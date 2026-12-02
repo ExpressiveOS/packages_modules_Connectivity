@@ -28,7 +28,9 @@ import static android.net.NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK;
 import static android.net.NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED;
 import static android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN;
 import static android.net.NetworkCapabilities.TRANSPORT_CELLULAR;
+import static android.net.NetworkCapabilities.TRANSPORT_TEST;
 
+import android.annotation.Hide;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.ConnectivityManager.NetworkCallback;
@@ -38,10 +40,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.os.Handler;
-import android.os.Process;
-import android.provider.Settings;
 import android.util.Log;
-import android.util.Range;
 import android.util.SparseIntArray;
 
 import androidx.annotation.NonNull;
@@ -80,17 +79,12 @@ import java.util.Set;
  * All callback methods are run on the same thread as the specified target
  * state machine.  This class does not require locking when accessed from this
  * thread.  Access from other threads is not advised.
- *
- * @hide
  */
+@Hide
 public class UpstreamNetworkMonitor {
     private static final String TAG = UpstreamNetworkMonitor.class.getSimpleName();
     private static final boolean DBG = false;
     private static final boolean VDBG = false;
-
-    // Copied from frameworks/base/core/java/android/provider/Settings.java
-    private static final String ALWAYS_ON_VPN_LOCKDOWN = "always_on_vpn_lockdown";
-    private static final String TETHERING_ALLOW_VPN_UPSTREAMS = "tethering_allow_vpn_upstreams";
 
     public static final int EVENT_ON_CAPABILITIES   = 1;
     public static final int EVENT_ON_LINKPROPERTIES = 2;
@@ -140,8 +134,6 @@ public class UpstreamNetworkMonitor {
     // The current system default network (not really used yet).
     private Network mDefaultInternetNetwork;
     private boolean mPreferTestNetworks;
-    // Set if the Internet is considered reachable via the main user's VPN network
-    private Network mTetheringUpstreamVpn;
 
     public UpstreamNetworkMonitor(Context ctx, Handler h, SharedLog log, EventListener listener) {
         mContext = ctx;
@@ -165,7 +157,11 @@ public class UpstreamNetworkMonitor {
             Log.wtf(TAG, "default network callback is already registered");
             return;
         }
-        registerAppropriateDefaultNetworkCallback();
+        mDefaultNetworkCallback = new UpstreamNetworkCallback(CALLBACK_DEFAULT_INTERNET);
+        // TODO (b/382413665): By definition, a local network cannot be the system default,
+        //  because it does not provide internet capability. Figure out whether this
+        //  is enforced in ConnectivityService. Or what will happen for tethering if it happens.
+        cm().registerSystemDefaultNetworkCallback(mDefaultNetworkCallback, mHandler);
         if (mEntitlementMgr == null) {
             mEntitlementMgr = entitle;
         }
@@ -200,34 +196,7 @@ public class UpstreamNetworkMonitor {
         releaseCallback(mListenUpstreamCallback);
         mListenUpstreamCallback = null;
 
-        mTetheringUpstreamVpn = null;
         mNetworkMap.clear();
-    }
-
-    public void maybeUpdateDefaultNetworkCallback() {
-        final NetworkCallback prevNetworkCallback = mDefaultNetworkCallback;
-        if (prevNetworkCallback != null) {
-            registerAppropriateDefaultNetworkCallback();
-            cm().unregisterNetworkCallback(prevNetworkCallback);
-        }
-    }
-
-    private void registerAppropriateDefaultNetworkCallback() {
-        mDefaultNetworkCallback = new UpstreamNetworkCallback(CALLBACK_DEFAULT_INTERNET);
-        // TODO (b/382413665): By definition, a local network cannot be the system default,
-        //  because it does not provide internet capability. Figure out whether this
-        //  is enforced in ConnectivityService. Or what will happen for tethering if it happens.
-        if (isAllowedToUseVpnUpstreams() && SdkLevel.isAtLeastU()) {
-            cm().registerDefaultNetworkCallbackForUid(Process.ROOT_UID, mDefaultNetworkCallback,
-                    mHandler);
-        } else {
-            cm().registerSystemDefaultNetworkCallback(mDefaultNetworkCallback, mHandler);
-        }
-    }
-
-    private boolean isAllowedToUseVpnUpstreams() {
-        return Settings.Secure.getInt(mContext.getContentResolver(),
-                TETHERING_ALLOW_VPN_UPSTREAMS, 0) == 1;
     }
 
     private void reevaluateUpstreamRequirements(boolean tryCell, boolean autoUpstream,
@@ -358,15 +327,6 @@ public class UpstreamNetworkMonitor {
      * Returns null if no current upstream is available.
      */
     public UpstreamNetworkState getCurrentPreferredUpstream() {
-        // Use VPN upstreams if hotspot settings allow.
-        if (isAllowedToUseVpnUpstreams()) {
-            if (mTetheringUpstreamVpn != null) {
-                return mNetworkMap.get(mTetheringUpstreamVpn);
-            } else if (Settings.Secure.getInt(mContext.getContentResolver(),
-                    ALWAYS_ON_VPN_LOCKDOWN, 0) == 1) {
-                return null;
-            }
-        }
         final UpstreamNetworkState dfltState = (mDefaultInternetNetwork != null)
                 ? mNetworkMap.get(mDefaultInternetNetwork)
                 : null;
@@ -408,7 +368,6 @@ public class UpstreamNetworkMonitor {
     }
 
     private void handleNetCap(Network network, NetworkCapabilities newNc) {
-        if (isSystemVpnUsable(newNc)) mTetheringUpstreamVpn = network;
         final UpstreamNetworkState prev = mNetworkMap.get(network);
         if (prev == null || newNc.equals(prev.networkCapabilities)) {
             // Ignore notifications about networks for which we have not yet
@@ -473,10 +432,6 @@ public class UpstreamNetworkMonitor {
         //       been lost (by any callback)
         //     - deletes the entry from the map only when the LISTEN_ALL
         //       callback gets notified.
-
-        if (network.equals(mTetheringUpstreamVpn)) {
-            mTetheringUpstreamVpn = null;
-        }
 
         if (!mNetworkMap.containsKey(network)) {
             // Ignore loss of networks about which we had not previously
@@ -596,6 +551,25 @@ public class UpstreamNetworkMonitor {
             if (mCallbackType == CALLBACK_LISTEN_UPSTREAM) {
                 recomputeLocalPrefixes();
             }
+
+            maybeReevaluateUpstreamForTest(network);
+        }
+
+        private void maybeReevaluateUpstreamForTest(Network network) {
+            if (mCallbackType != CALLBACK_LISTEN_UPSTREAM) return;
+
+            // If not preferring test networks, don't re-evaluate (use regular upstream selection).
+            if (!mPreferTestNetworks) return;
+
+            // Static analysis can't tell that ns.networkCapabilities is never null.
+            final UpstreamNetworkState ns = mNetworkMap.get(network);
+            final boolean isTestNetwork = ns != null && ns.networkCapabilities != null
+                    && ns.networkCapabilities.hasTransport(TRANSPORT_TEST);
+
+            // Any time a test network connects, re-run upstream selection.
+            // There is no need to re-run it when a test network disconnects, because handleLost
+            // will send an EVENT_ON_LOST, which will trigger upstream selection.
+            if (isTestNetwork) reevaluateUpstreamForTest();
         }
 
         @Override
@@ -692,22 +666,6 @@ public class UpstreamNetworkMonitor {
                && !isCellular(ns.networkCapabilities);
     }
 
-    private static boolean isSystemVpnUsable(NetworkCapabilities nc) {
-        return (nc != null)
-                && appliesToRootUid(nc) // Only VPNs in system user apply to root UID
-                && !nc.hasCapability(NET_CAPABILITY_NOT_VPN)
-                && nc.hasCapability(NET_CAPABILITY_INTERNET);
-    }
-
-    private static boolean appliesToRootUid(NetworkCapabilities nc) {
-        final Set<Range<Integer>> uids = nc.getUids();
-        if (uids == null) return true;
-        for (final Range<Integer> range : uids) {
-            if (range.contains(Process.ROOT_UID)) return true;
-        }
-        return false;
-    }
-
     private static UpstreamNetworkState findFirstDunNetwork(
             Iterable<UpstreamNetworkState> netStates) {
         for (UpstreamNetworkState ns : netStates) {
@@ -759,7 +717,17 @@ public class UpstreamNetworkMonitor {
 
     /** Set test network as preferred upstream. */
     public void setPreferTestNetworks(boolean prefer) {
+        if (prefer == mPreferTestNetworks) return;
         mPreferTestNetworks = prefer;
+        reevaluateUpstreamForTest();
+    }
+
+    /** Forces Tethering to perform upstream selection again. */
+    private void reevaluateUpstreamForTest() {
+        // TODO: This is not the right message to use, but it does run the necessary code.
+        // TODO: Consolidate tethering upstream selection to a simple state machine that just
+        // picks, in order a) test networks, b) DUN if enabled, c) default Internet network.
+        mEventListener.onUpstreamEvent(EVENT_DEFAULT_SWITCHED, null);
     }
 
     /** An interface to notify upstream network changes. */

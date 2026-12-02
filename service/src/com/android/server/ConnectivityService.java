@@ -16,9 +16,6 @@
 
 package com.android.server;
 
-import static android.net.NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_BANDWIDTH;
-import static android.net.NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_LATENCY;
-import static android.net.NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_UNIFIED_COMMUNICATIONS;
 import static android.Manifest.permission.RECEIVE_DATA_ACTIVITY_CHANGE;
 import static android.app.ActivityManager.UidFrozenStateChangedCallback.UID_FROZEN_STATE_FROZEN;
 import static android.content.pm.PackageManager.FEATURE_BLUETOOTH;
@@ -52,6 +49,7 @@ import static android.net.ConnectivityManager.CALLBACK_LOCAL_NETWORK_INFO_CHANGE
 import static android.net.ConnectivityManager.CALLBACK_LOSING;
 import static android.net.ConnectivityManager.CALLBACK_LOST;
 import static android.net.ConnectivityManager.CALLBACK_PRECHECK;
+import static android.net.ConnectivityManager.CALLBACK_PROXY_CHANGED;
 import static android.net.ConnectivityManager.CALLBACK_RESERVED;
 import static android.net.ConnectivityManager.CALLBACK_RESUMED;
 import static android.net.ConnectivityManager.CALLBACK_SUSPENDED;
@@ -84,7 +82,6 @@ import static android.net.ConnectivityManager.TYPE_WIFI_P2P;
 import static android.net.ConnectivityManager.getNetworkTypeName;
 import static android.net.ConnectivityManager.isNetworkTypeValid;
 import static android.net.ConnectivitySettingsManager.L4S_DEVELOPER_OPTION;
-import static android.net.ConnectivitySettingsManager.L4S_DEVELOPER_OPTION_ENABLED;
 import static android.net.ConnectivitySettingsManager.PRIVATE_DNS_MODE_OPPORTUNISTIC;
 import static android.net.INetd.LOCAL_NET_ID;
 import static android.net.INetd.PERMISSION_INTERNET;
@@ -109,6 +106,9 @@ import static android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN;
 import static android.net.NetworkCapabilities.NET_CAPABILITY_OEM_PAID;
 import static android.net.NetworkCapabilities.NET_CAPABILITY_OEM_PRIVATE;
 import static android.net.NetworkCapabilities.NET_CAPABILITY_PARTIAL_CONNECTIVITY;
+import static android.net.NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_BANDWIDTH;
+import static android.net.NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_LATENCY;
+import static android.net.NetworkCapabilities.NET_CAPABILITY_PRIORITIZE_UNIFIED_COMMUNICATIONS;
 import static android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED;
 import static android.net.NetworkCapabilities.NET_ENTERPRISE_ID_1;
 import static android.net.NetworkCapabilities.NET_ENTERPRISE_ID_5;
@@ -175,18 +175,16 @@ import static com.android.server.NetIdManager.MAX_NET_ID;
 import static com.android.server.NetIdManager.MIN_NET_ID;
 import static com.android.server.connectivity.ConnectivityFlags.CELLULAR_DATA_INACTIVITY_TIMEOUT;
 import static com.android.server.connectivity.ConnectivityFlags.CLOSE_QUIC_CONNECTION;
-import static com.android.server.connectivity.ConnectivityFlags.CONSTRAINED_DATA_SATELLITE_METRICS;
 import static com.android.server.connectivity.ConnectivityFlags.DELAY_DESTROY_SOCKETS;
 import static com.android.server.connectivity.ConnectivityFlags.INGRESS_TO_VPN_ADDRESS_FILTERING;
 import static com.android.server.connectivity.ConnectivityFlags.NAMESPACE_TETHERING_BOOT;
 import static com.android.server.connectivity.ConnectivityFlags.QUEUE_CALLBACKS_FOR_FROZEN_APPS;
 import static com.android.server.connectivity.ConnectivityFlags.QUEUE_NETWORK_AGENT_EVENTS_AFTER_B;
-import static com.android.server.connectivity.ConnectivityFlags.SATISFIED_BY_LOCAL_NETWORK_METRICS;
-import static com.android.server.connectivity.ConnectivityFlags.USE_SATELLITE_REPORTED_SUSPENDED_AND_ROAMING;
 import static com.android.server.connectivity.ConnectivityFlags.WIFI_DATA_INACTIVITY_TIMEOUT;
 
 import android.Manifest;
 import android.annotation.CheckResult;
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.annotation.RequiresApi;
@@ -260,7 +258,6 @@ import android.net.NetworkInfo;
 import android.net.NetworkInfo.DetailedState;
 import android.net.NetworkMonitorManager;
 import android.net.NetworkPolicyManager;
-import android.net.NetworkPolicyManager.AllowedTransportsCallback;
 import android.net.NetworkPolicyManager.NetworkPolicyCallback;
 import android.net.NetworkProvider;
 import android.net.NetworkRequest;
@@ -275,6 +272,7 @@ import android.net.NetworkWatchlistManager;
 import android.net.OemNetworkPreferences;
 import android.net.PrivateDnsConfigParcel;
 import android.net.ProfileNetworkPreference;
+import android.net.ProfileProxyConfig;
 import android.net.ProxyInfo;
 import android.net.QosCallbackException;
 import android.net.QosFilter;
@@ -339,13 +337,13 @@ import android.telephony.TelephonyManager;
 import android.text.TextUtils;
 import android.util.ArrayMap;
 import android.util.ArraySet;
+import android.util.IndentingPrintWriter;
 import android.util.LocalLog;
 import android.util.Log;
 import android.util.Pair;
 import android.util.Range;
 import android.util.SparseArray;
 import android.util.SparseIntArray;
-import android.util.SparseLongArray;
 import android.util.StatsEvent;
 
 import androidx.annotation.ChecksSdkIntAtLeast;
@@ -353,7 +351,6 @@ import androidx.annotation.ChecksSdkIntAtLeast;
 import com.android.connectivity.resources.R;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.VisibleForTesting;
-import com.android.internal.util.IndentingPrintWriter;
 import com.android.internal.util.MessageUtils;
 import com.android.metrics.ConnectionDurationForTransports;
 import com.android.metrics.ConnectionDurationPerTransports;
@@ -367,7 +364,6 @@ import com.android.metrics.NetworkRequestCount;
 import com.android.metrics.RequestCountForType;
 import com.android.metrics.SatelliteAccessInfo;
 import com.android.metrics.SatelliteCoarseUsageMetricsCollector;
-import com.android.metrics.SatisfiedByLocalNetworkMetrics;
 import com.android.modules.utils.BasicShellCommandHandler;
 import com.android.modules.utils.build.SdkLevel;
 import com.android.net.module.util.BaseNetdUnsolicitedEventListener;
@@ -437,8 +433,11 @@ import com.android.server.connectivity.ProfileNetworkPreferenceInfo;
 import com.android.server.connectivity.ProxyTracker;
 import com.android.server.connectivity.QosCallbackTracker;
 import com.android.server.connectivity.QuicConnectionCloser;
+import com.android.server.connectivity.TcpMetricsLogger;
 import com.android.server.connectivity.UidRangeUtils;
 import com.android.server.connectivity.VpnNetworkPreferenceInfo;
+import com.android.server.connectivity.dns.BaseDnsConfigService;
+import com.android.server.connectivity.dns.DnsConfigService;
 import com.android.server.connectivity.proxy.MultiProxyTracker;
 import com.android.server.connectivity.wear.CompanionDeviceManagerProxyService;
 
@@ -476,6 +475,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.StringJoiner;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -483,11 +483,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
-import java.util.stream.Collectors;
 
-/**
- * @hide
- */
+@Hide
 @TargetApi(Build.VERSION_CODES.S)
 public class ConnectivityService extends IConnectivityManager.Stub
         implements BroadcastReceiveHelper.Delegate {
@@ -558,8 +555,14 @@ public class ConnectivityService extends IConnectivityManager.Stub
     static final String BPF_L4S_EGRESS_ETH_PROG =
             BPF_NETD_PATH + "prog_netd_schedcls_egress_accecn_eth";
     @VisibleForTesting
+    static final String BPF_L4S_EGRESS_AUTO_ETH_PROG =
+            BPF_NETD_PATH + "prog_netd_schedcls_egress_accecn_auto_eth";
+    @VisibleForTesting
     static final String BPF_L4S_EGRESS_RAWIP_PROG =
             BPF_NETD_PATH + "prog_netd_schedcls_egress_accecn_rawip";
+    @VisibleForTesting
+    static final String BPF_L4S_EGRESS_AUTO_RAWIP_PROG =
+            BPF_NETD_PATH + "prog_netd_schedcls_egress_accecn_auto_rawip";
 
     // The maximum value for the blocking validation result, in milliseconds.
     public static final int MAX_VALIDATION_IGNORE_AFTER_ROAM_TIME_MS = 10000;
@@ -604,18 +607,12 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     private final boolean mRequestRestrictedWifiEnabled;
     private final boolean mBackgroundFirewallChainEnabled;
-
-    private final boolean mUseDeclaredMethodsForCallbacksEnabled;
     private final boolean mQueueNetworkAgentEventsInSystemServer;
 
     // Flag to delay callbacks for frozen apps, suppressing duplicate and stale callbacks.
     private final boolean mQueueCallbacksForFrozenApps;
-    // Flag for early link properties update
-    private final boolean mSupportEarlyLinkPropertiesUpdateForVPN;
     private final boolean mConstrainedDataSatelliteMetrics;
-    private final boolean mUseSatelliteReportedSuspendedAndRoaming;
-    // Flag for ott network slicing enable status
-    private final boolean mIsOttNetworkSlicingEnabled;
+    private final boolean mMultiProxyEnabled;
 
     /**
      * Uids ConnectivityService tracks blocked status of to send blocked status callbacks.
@@ -644,333 +641,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
      * of uids that register network callbacks.
      */
     private final SparseIntArray mUidBlockedReasons = new SparseIntArray();
-
-    /** Map of UID to its bit-packed allowed transports. */
-    private SparseLongArray mUidAllowedTransports = new SparseLongArray();
-
-    /** Allowed UID ranges provided to Netd, tracked based on the netId to which they belong. */
-    @GuardedBy("mNetworkForNetId")
-    private Map<Integer, NativeUidRangeConfig> mNetIdToAllowlist =
-            new HashMap<Integer, NativeUidRangeConfig>();
-
-    /**
-     * UIDs that we wish to be denied access to networks based on certain policies, grouped by the
-     * netId to which they belong. Used to prevent affected UIDs from getting online through a VPN
-     * or from receiving incoming traffic when their active network is denied to them.
-     */
-    @GuardedBy("mNetworkForNetId")
-    private Map<Integer, List<Integer>> mNetIdToDisallowedUids = new HashMap<>();
-
-    private void setUidsAllowedTransports(@NonNull final int[] uids,
-            @NonNull final long[] allowedTransportsPacked) {
-        mHandler.post(() -> handleSetUidsAllowedTransports(uids, allowedTransportsPacked));
-    }
-
-    private void handleSetUidsAllowedTransports(@NonNull final int[] uids,
-            @NonNull final long[] allowedTransportsPacked) {
-        for (int i = 0; i < uids.length; i++) {
-            final int uid = uids[i];
-            final long transportsPacked = allowedTransportsPacked[i];
-            mUidAllowedTransports.put(uid, transportsPacked);
-        }
-        if (DDBG) Log.d(TAG, "setUidsAllowedTransports: Processing " + uids.length + " UIDs...");
-        for (final var nai : mNetworkAgentInfos) {
-            updateDisallowedUidsForNetwork(nai);
-            if (nai.isVPN()) {
-                // VPNs manage their own allowed UID ranges, so we handle them via denylist above.
-                continue;
-            }
-            for (final int uid : uids) {
-                if (nai.networkCapabilities.appliesToUid(uid)) {
-                    updateAllowedUidsForNetwork(nai);
-                    break;
-                }
-            }
-        }
-        if (DDBG) Log.d(TAG, "setUidsAllowedTransports: Processed " + uids.length + " UIDs.");
-    }
-
-    // The last UID denylist that we supplied to BPF.
-    // To support access across threads, do not modify after assignment.
-    private Set<Integer> mLastDisallowedUidsDenylist = Set.of();
-
-    /**
-     * Computes which policies apply to the given network to determine which UIDs should be
-     * prevented from accessing that network. Then, for each network with disallowed UIDs, checks
-     * whether the network is currently the active network for the UID, and if so, prevents the
-     * UID from accessing networks entirely via a denylist. Without this, UIDs are able to use VPNs
-     * even if their policy disallows it, because the VPN itself manages its allowed UID ranges.
-     * Additionally, this prevents incoming traffic for UIDs whose active network is disallowed.
-     *
-     * NOTE: UIDs with restricted networking permission are never disallowed.
-     */
-    private void updateDisallowedUidsForNetwork(@NonNull final NetworkAgentInfo nai) {
-        ensureRunningOnConnectivityServiceThread();
-
-        final var netId = nai.network.netId;
-        final var ourTag = "updateDisallowedUidsForNetwork(" + netId + "): ";
-        if (DDBG) Log.d(TAG, ourTag + "begin");
-        final var disallowedUids = getUidsDisallowedByPolicyForNetwork(nai);
-        final Set<Integer> prevDenylist;
-        final Set<Integer> newDenylist = new ArraySet<Integer>();
-        synchronized (mNetworkForNetId) {
-            prevDenylist = mLastDisallowedUidsDenylist;
-            if (mNetworkForNetId.contains(netId)) {
-                // Only store the disallowed UIDs if this network still exists.
-                mNetIdToDisallowedUids.put(netId, disallowedUids);
-            }
-            for (final var entry : mNetIdToDisallowedUids.entrySet()) {
-                final var entryNetId = entry.getKey();
-                final var entryDisallowedUids = entry.getValue();
-                entryDisallowedUids.forEach(uid -> {
-                    if (mPermissionMonitor.hasRestrictedNetworksPermission(uid)) {
-                        // Skip denylist for UIDs with restricted networks permission.
-                        return;
-                    }
-                    // Disallowing UIDs is only applicable if the network is the UID's active
-                    // network. For us, a VPN that is still connecting should still be considered,
-                    // because it is *about* to become the active network, and we are reacting
-                    // early. If we do not include connecting VPNs, we get no result.
-                    // Also, if we don't know the active network, denying is fine for now.
-                    final var activeNetwork = getActiveNetworkOrConnectingVpnForUidInternal(
-                            uid, true /* ignoreBlocked */);
-                    if (activeNetwork == null || entryNetId == activeNetwork.netId) {
-                        newDenylist.add(uid);
-                    }
-                });
-            }
-            mLastDisallowedUidsDenylist = Collections.unmodifiableSet(newDenylist);
-        }
-        // NOTE: Setting UID rules individually is exponentially faster than replacing the whole
-        // firewall chain for some reason (<1ms vs 10+ms, even with few UIDs for the latter
-        // and hundreds for the former).
-        final var toAdd = newDenylist.stream().filter(uid -> !prevDenylist.contains(uid))
-                .collect(Collectors.toSet());
-        if (DDBG) {
-            synchronized (mNetworkForNetId) {
-                Log.d(TAG, ourTag + "Disallowed UIDs per netId: " + mNetIdToDisallowedUids);
-            }
-            Log.d(TAG, ourTag + "Prev denylist: " + prevDenylist);
-            Log.d(TAG, ourTag + "New denylist: " + newDenylist);
-        }
-        final var toRemove = prevDenylist.stream().filter(uid -> !newDenylist.contains(uid))
-                .collect(Collectors.toSet());
-        if (DDBG) Log.d(TAG, ourTag + "toAdd: " + toAdd + "; toRemove: " + toRemove);
-        if (toAdd.isEmpty() && toRemove.isEmpty()) {
-            // Nothing to do.
-            return;
-        }
-        boolean anyFailed = false;
-        for (final int uid : toAdd) {
-            try {
-                mBpfNetMaps.setUidRule(ConnectivityManager.FIREWALL_CHAIN_OEM_DENY_1, uid,
-                        FIREWALL_RULE_DENY);
-            } catch (ServiceSpecificException e) {
-                loge(ourTag + "Failed to add uid " + uid, e);
-                anyFailed = true;
-                break;
-            }
-        }
-        if (!anyFailed) {
-            for (final int uid : toRemove) {
-                try {
-                    mBpfNetMaps.setUidRule(ConnectivityManager.FIREWALL_CHAIN_OEM_DENY_1, uid,
-                            FIREWALL_RULE_ALLOW);
-                } catch (ServiceSpecificException e) {
-                    loge(ourTag + "Failed to remove uid " + uid, e);
-                    anyFailed = true;
-                    break;
-                }
-            }
-        }
-        if (anyFailed) {
-            // Should never happen, but just in case.
-            replaceFirewallChain(ConnectivityManager.FIREWALL_CHAIN_OEM_DENY_1,
-                    newDenylist.stream().mapToInt(Integer::intValue).toArray());
-        }
-        // Tell NPMS about the changes, primarily so the firewall icon can reflect them.
-        mPolicyManager.notifyDenylistChanged(toAdd.stream().mapToInt(Integer::intValue).toArray(),
-                toRemove.stream().mapToInt(Integer::intValue).toArray());
-        if (DDBG) Log.d(TAG, ourTag + "end");
-    }
-
-
-    /**
-     * Generates an allowlist configuration for Netd that reflects a network's allowed UIDs and
-     * includes a sub priority to allow the network to act as a default network for the UIDs
-     * if it is considered to be the default network overall. This default network handling is
-     * required, or else UIDs that do not make specific network requests will have no connectivity.
-     */
-    private NativeUidRangeConfig getAllowlistedNativeUidRangeConfigForNetwork(
-            @NonNull final NetworkAgentInfo nai) {
-        final int netId = nai.network.netId;
-        final var uidsAllowedByPolicy = getUidRangeParcelsAllowedByPolicyForNetwork(nai);
-        final boolean isDefault = isDefaultNetwork(nai);
-        final int subPriority = isDefault ? PREFERENCE_ORDER_LOWEST_WITH_DEFAULT
-                : PREFERENCE_ORDER_IRRELEVANT_BECAUSE_NOT_DEFAULT;
-        return new NativeUidRangeConfig(netId, uidsAllowedByPolicy, subPriority);
-    }
-
-    /**
-     * Updates our tracked configurations for Netd based on changes to default networks, and
-     * informs Netd if any changes need to be made to ensure that allowed UIDs do or do not utilize
-     * changed networks as their default network. This default network handling is required, or
-     * else UIDs that do not make specific network requests will have no connectivity or will
-     * have their traffic traverse the wrong network.
-     */
-    private void updateUidDefaultNetworkRules(@Nullable final NetworkAgentInfo newDefaultNetwork) {
-        final Integer defaultNetId = newDefaultNetwork == null ? null
-                : newDefaultNetwork.network.netId;
-        final var configs = new ArrayList<Pair<NativeUidRangeConfig, NativeUidRangeConfig>>();
-        final var networksForUpdateDisallowedUids = new ArrayList<NetworkAgentInfo>();
-        synchronized (mNetworkForNetId) {
-            for (final var config : mNetIdToAllowlist.values()) {
-                final var configIsDefault =
-                        config.subPriority == PREFERENCE_ORDER_LOWEST_WITH_DEFAULT;
-                final int subPriority;
-                if (configIsDefault && !Objects.equals(config.netId, defaultNetId)) {
-                    // Remove and replace any existing rules with a subPriority for default.
-                    subPriority = PREFERENCE_ORDER_IRRELEVANT_BECAUSE_NOT_DEFAULT;
-                } else if (!configIsDefault && Objects.equals(config.netId, defaultNetId)) {
-                    // Remove and replace any existing rules with a subPriority for default.
-                    subPriority = PREFERENCE_ORDER_LOWEST_WITH_DEFAULT;
-                } else {
-                    continue;
-                }
-                final var newConfig =
-                        new NativeUidRangeConfig(config.netId, config.uidRanges, subPriority);
-                mNetIdToAllowlist.put(newConfig.netId, newConfig);
-                configs.add(new Pair<>(config, newConfig));
-                final var nai = mNetworkForNetId.get(config.netId);
-                if (nai != null) {
-                    networksForUpdateDisallowedUids.add(nai);
-                }
-            }
-        }
-        for (final var pair : configs) {
-            try {
-                mNetd.networkAddUidRangesParcel(pair.second);
-                mNetd.networkRemoveUidRangesParcel(pair.first);
-            } catch (RemoteException | ServiceSpecificException e) {
-                loge("updateUidDefaultNetworkRules: Exception while updating", e);
-            }
-        }
-        for (final var nai : networksForUpdateDisallowedUids) {
-            updateDisallowedUidsForNetwork(nai);
-        }
-    }
-
-    /**
-     * Generates and stores an allowlist configuration based on the policies that apply to the
-     * given network, and sends this configuration to Netd. Uses the same methods for adding UID
-     * range-based IP rules as is used by VPNs or by restricted networks which manually specify
-     * their allowed UIDs, ensuring absent UIDs cannot be routed there. {@see updateAllowedUids}
-     */
-    private void updateAllowedUidsForNetwork(@NonNull final NetworkAgentInfo nai) {
-        if (!nai.networkInfo.isConnected()) {
-            // Network is not connected, so we cannot currently update allowed UIDs.
-            // If we try, Netd responds with: "Machine is not on the network (code 64)"
-            return;
-        }
-        final int netId = nai.network.netId;
-        final var ourTag = "updateAllowedUidsForNetwork(" + netId + "): ";
-        if (DDBG) Log.d(TAG, ourTag + "begin");
-        final var config = getAllowlistedNativeUidRangeConfigForNetwork(nai);
-        final NativeUidRangeConfig lastConfig;
-        synchronized (mNetworkForNetId) {
-            lastConfig = mNetIdToAllowlist.get(netId);
-            mNetIdToAllowlist.put(netId, config);
-        }
-        try {
-            if (config.uidRanges != null && config.uidRanges.length > 0) {
-                mNetd.networkAddUidRangesParcel(config);
-            }
-            if (lastConfig != null && lastConfig.uidRanges != null
-                    && lastConfig.uidRanges.length > 0) {
-                mNetd.networkRemoveUidRangesParcel(lastConfig);
-            }
-        } catch (Exception e) {
-            loge(ourTag + "Exception encountered", e);
-        }
-        if (DDBG) Log.d(TAG, ourTag + "end");
-    }
-
-    private static final long TRANSPORT_VPN_FLAG = 1 << TRANSPORT_VPN;
-
-    /**
-     * Returns true if all of the provided transports are allowed, or if transports represent
-     * a VPN and VPNs are allowed. Otherwise, returns false.
-     */
-    private static boolean areTransportsAllowed(final long transports,
-            final long allowedTransports) {
-        // TODO: In the future, we may want to provide a way to restrict VPN access based on
-        // its other transports, e.g. to block apps from using mobile data even if that data
-        // is over a VPN. This is possible by removing or extending the check below.
-        if ((transports & TRANSPORT_VPN_FLAG) != 0) {
-            // For a VPN, all that matters is VPN access, nothing else.
-            return (allowedTransports & TRANSPORT_VPN_FLAG) != 0;
-        }
-        return (allowedTransports & transports) == transports;
-    }
-
-    /**
-     * Returns a list of UIDs that are policy-restricted based on the provided network and its
-     * capabilities. Networks that are restricted by the system choose their own allowed UIDs,
-     * so we do not disallow any UIDs for those networks.
-     */
-    private List<Integer> getUidsDisallowedByPolicyForNetwork(
-            @NonNull final NetworkAgentInfo nai) {
-        final var ourTag = "getUidsDisallowedByPolicyForNetwork(" + nai.network.netId + "): ";
-        final var uids = new ArrayList<Integer>();
-        if (!nai.networkInfo.isConnectedOrConnecting()) {
-            // Network is not connected so nothing needs to be disallowed.
-            if (DDBG) Log.d(TAG, ourTag + "not connected, so empty");
-            return uids;
-        }
-        final NetworkCapabilities nc = nai.networkCapabilities;
-        if (!nc.hasCapability(NET_CAPABILITY_NOT_RESTRICTED)) {
-            // We do not want to meddle with networks that are already considered restricted.
-            // These will have their own allowed UIDs.
-            if (DDBG) Log.d(TAG, ourTag + "restricted, so empty");
-            return uids;
-        }
-        final long packedTransports = BitUtils.packBits(nc.getTransportTypes());
-        if (packedTransports == 0L) {
-            // If we are not supplied with transports to check, nothing is allowed.
-            if (DDBG) Log.d(TAG, ourTag + "transports == 0L, so empty");
-            return uids;
-        }
-        final int size = mUidAllowedTransports.size();
-        int lastUid = 0;
-        for (int i = 0; i < size; i++) {
-            int uid = mUidAllowedTransports.keyAt(i);
-            long allowedTransports = mUidAllowedTransports.valueAt(i);
-            if (!nc.appliesToUid(uid)) continue;
-            if (!areTransportsAllowed(packedTransports, allowedTransports)) {
-                uids.add(uid);
-            }
-        }
-        return uids;
-    }
-
-    /**
-     * Returns an array of UidRangeParcel representing all possible UIDs that are not restricted
-     * by policy, based on the provided network and its capabilities.
-     */
-    private UidRangeParcel[] getUidRangeParcelsAllowedByPolicyForNetwork(
-            @NonNull final NetworkAgentInfo nai) {
-        final var uids = getUidsDisallowedByPolicyForNetwork(nai);
-        final var ranges = new ArrayList<UidRangeParcel>();
-        int lastUid = 0;
-        for (final Integer uid : uids) {
-            if (uid != lastUid) {
-                ranges.add(new UidRangeParcel(lastUid, uid - 1));
-            }
-            lastUid = uid + 1;
-        }
-        ranges.add(new UidRangeParcel(lastUid, Integer.MAX_VALUE));
-        return ranges.toArray(new UidRangeParcel[0]);
-    }
 
     private final Context mContext;
     private final ConnectivityResources mResources;
@@ -1083,8 +753,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
      * for each UID, and {@code ConnectivityService} constructs the request accordingly.
      */
     public static final int PREFERENCE_ORDER_APP_OPT_IN = 40;
-    // Lowest subpriority that still adds default network rules.
-    static final int PREFERENCE_ORDER_LOWEST_WITH_DEFAULT = 998;
     // Preference order that signifies the network shouldn't be set as a default network for
     // the UIDs, only give them access to it. TODO : replace this with a boolean
     // in NativeUidRangeConfig
@@ -1382,6 +1050,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
      * obj = ProxyInfo
      */
     private static final int EVENT_GLOBAL_PROXY_CHANGED = 66;
+    /**
+     * Event to set profile proxy configuration.
+     * obj = ProfileProxyConfigParams
+     */
+    private static final int EVENT_SET_PROFILE_PROXY_CONFIG = 67;
 
     /**
      * Argument for {@link #EVENT_PROVISIONING_NOTIFICATION} to indicate that the notification
@@ -1439,7 +1112,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     @VisibleForTesting
     final ConnectivityDiagnosticsHandler mConnectivityDiagnosticsHandler;
 
-    private final DnsManager mDnsManager;
+    private final BaseDnsConfigService mDnsManager;
     @VisibleForTesting
     final NetworkRanker mNetworkRanker;
 
@@ -1473,6 +1146,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     private final NetworkNotificationManager mNotifier;
     private final LingerMonitor mLingerMonitor;
     private final AppOptInDefaultNetworkController mAppOptInDefaultNetworkController;
+    private final TcpMetricsLogger mTcpMetricsLogger;
     private final SatelliteCoarseUsageMetricsCollector mSatelliteCoarseUsageMetricsCollector;
 
     private final L2capNetworkProvider mL2capNetworkProvider;
@@ -1502,7 +1176,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     private final IpConnectivityLog mMetricsLog;
     private final DefaultNetworkRematchMetrics mDefaultNetworkRematchMetrics;
-    private final SatisfiedByLocalNetworkMetrics mSatisfiedByLocalNetworkMetrics;
 
     @Nullable private final NetworkRequestStateStatsMetrics mNetworkRequestStateStatsMetrics;
 
@@ -1551,6 +1224,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     // Flag to close QUIC connection for registered sockets when apps lose network access.
     private final boolean mCloseQuicConnection;
+
+    // Flag to enable support for multiple private DNS configurations
+    private final boolean mMultiPrivateDnsConfig;
 
     // This is null if mCloseQuicConnection is false
     @Nullable
@@ -1966,6 +1642,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
             return SdkLevel.isAtLeastB();
         }
 
+        public boolean isAtLeastC() {
+            return SdkLevel.isAtLeastC();
+        }
+
         public boolean isAtLeast25Q4() {
             return SdkUtil.isAtLeast25Q4();
         }
@@ -1980,6 +1660,27 @@ public class ConnectivityService extends IConnectivityManager.Stub
          */
         public boolean isMultiProxyEnabled() {
             return com.android.tethering.flags.Flags.enableMultiProxySystem();
+        }
+
+        /**
+         * Whether the multi-user Private DNS configuration is enabled.
+         */
+        public boolean isMultiPrivateDnsConfigEnabled() {
+            return com.android.tethering.flags.Flags.multiPrivateDnsConfig();
+        }
+
+        /**
+         * Whether the new DNS proxy is enabled.
+         */
+        public boolean useNewDnsProxy() {
+            return com.android.tethering.flags.Flags.useNewDnsProxy();
+        }
+
+        /**
+         * Whether to enable L4S in automatic mode.
+         */
+        public boolean l4sEnableAutomaticModeFlag() {
+            return com.android.tethering.flags.Flags.l4sAutomaticMode();
         }
 
         /** Get SystemClock.elapsedRealtime() */
@@ -2173,6 +1874,16 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         /**
+         * @see TcpMetricsLogger
+         */
+        @NonNull
+        @RequiresApi(Build.VERSION_CODES.CINNAMON_BUN)
+        public TcpMetricsLogger makeTcpMetricsLogger(
+                @NonNull final Handler handler) {
+            return new TcpMetricsLogger(handler);
+        }
+
+        /**
          * @see SatelliteCoarseUsageMetricsCollector
          */
         @Nullable
@@ -2187,15 +1898,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         @Nullable
         public DefaultNetworkRematchMetrics makeDefaultNetworkRematchMetrics() {
             return new DefaultNetworkRematchMetrics();
-        }
-
-        /**
-         * @see SatisfiedByLocalNetworkMetrics
-         */
-        @Nullable
-        public SatisfiedByLocalNetworkMetrics makeSatisfiedByLocalNetworkMetrics(Context context,
-                Handler handler) {
-            return new SatisfiedByLocalNetworkMetrics(context, handler);
         }
 
         /** Creates an L2capNetworkProvider */
@@ -2277,13 +1979,21 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         /**
+         * Initialize the loopback access event consumer.
+         */
+        @RequiresApi(Build.VERSION_CODES.CINNAMON_BUN)
+        public void initLoopbackEventConsumer() {
+            BpfEventPoller.nativeInitLoopbackEventConsumer();
+        }
+
+        /**
          * Creates a LocalNetEventListener.
          */
-        @RequiresApi(Build.VERSION_CODES.BAKLAVA)
+        @RequiresApi(Build.VERSION_CODES.CINNAMON_BUN)
         public LocalNetEventListener getLocalNetEventListener(
-                Context context, Looper looper, boolean metricsEnabled, boolean noteOpsEnabled) {
+                PackageManager packageManager, AppOpsManager appOpsManager, Looper looper) {
             return new LocalNetEventListener(
-                    context, looper, metricsEnabled, noteOpsEnabled);
+                    packageManager, appOpsManager, looper);
         }
 
         /**
@@ -2451,8 +2161,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
          * Create {@link QuicConnectionCloser}.
          */
         public QuicConnectionCloser makeQuicConnectionCloser(
-                final SparseArray<NetworkAgentInfo> networkForNetId, final Handler handler) {
-            return new QuicConnectionCloser(networkForNetId, handler);
+                final Map<Network, NetworkAgentInfo> networkAgentInfos,
+                final Handler handler) {
+            return new QuicConnectionCloser(networkAgentInfos, handler);
         }
 
         /** Whether the flag for connectivity service socket destroy is enabled or not. */
@@ -2460,10 +2171,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
             return Flags.connectivityServiceDestroySocket();
         }
 
-        /** Whether the flag for connectivity service modify qdisc clsact is enabled or not. */
-        public boolean flagConnectivityServiceModifyQdiscClsact() {
-            return Flags.connectivityServiceModifyQdiscClsact();
-        }
 
         /**
          * Retrieves the network interface index for a given interface name.
@@ -2523,16 +2230,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         /**
-         * Whether to randomize the tethering prefix for bluetooth as well. Requires T+ because
-         * in S this code is in the platform.
-         * This method is intended to be called only a single time.
-         * The flag value can change at runtime via a server push.
-         */
-        public boolean shouldBluetoothTetheringUseRandomAddress() {
-            return SdkLevel.isAtLeastT();
-        }
-
-        /**
          * Whether queue network agent events in the system server should be enabled.
          */
         public boolean shouldQueueNetworkAgentEventsInSystemServer() {
@@ -2541,10 +2238,34 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         /**
-         * @see com.android.tethering.mainline.beta.Flags#lnpDeveloperOptIn()
+         * @see DnsManager.Dependencies
          */
-        public boolean isLnpDeveloperOptInEnabled() {
-            return com.android.tethering.mainline.beta.Flags.lnpDeveloperOptIn();
+        public DnsManager.Dependencies makeDnsManagerDeps() {
+            return new DnsManager.Dependencies();
+        }
+
+        public boolean isQuiche024Enabled() {
+            final boolean force024 = com.android.tethering.flags.Flags.forceUseQuiche024();
+            final boolean force017 = com.android.tethering.flags.Flags.forceUseQuiche017();
+            if (force024 && force017) {
+                throw new IllegalStateException(
+                        "Cannot enable both force_use_quiche_0_24 and force_use_quiche_0_17");
+            }
+            if (force024) {
+                return true;
+            }
+            if (force017) {
+                return false;
+            }
+            return com.android.tethering.flags.Flags.useQuiche024();
+        }
+
+        /**
+         * Instrumentation helper called on Binders sent by apps, so tests
+         * can intercept and instrument them.
+         */
+        public IBinder interceptCallbackBinder(@NonNull final IBinder b) {
+            return b;
         }
     }
 
@@ -2648,19 +2369,18 @@ public class ConnectivityService extends IConnectivityManager.Stub
         mPolicyManager = mContext.getSystemService(NetworkPolicyManager.class);
         mDnsResolver = Objects.requireNonNull(dnsresolver, "missing IDnsResolver");
 
-        boolean multiProxyEnabled =
+        mMultiProxyEnabled =
                 mDeps.isMultiProxyEnabled()
                         && mResources.get().getBoolean(R.bool.config_enable_multi_proxy_system);
-        mProxyTracker = multiProxyEnabled
+        mProxyTracker = mMultiProxyEnabled
                 ? mDeps.makeMultiProxyTracker(mContext, mHandler)
                 : mDeps.makeProxyTracker(mContext, mHandler);
 
-        if (mDeps.isAtLeastB()) {
+        if (mDeps.isAtLeast26Q2()) {
             mLocalNetEventListener = mDeps.getLocalNetEventListener(
-                    mContext,
-                    mHandler.getLooper(),
-                    mBpfNetMaps.isLocalNetMetricsEnabled(),
-                    mBpfNetMaps.isAccessLocalNetworkPermissionEnabled());
+                    mContext.getPackageManager(),
+                    mContext.getSystemService(AppOpsManager.class),
+                    mHandler.getLooper());
         } else {
             mLocalNetEventListener = null;
         }
@@ -2669,17 +2389,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         mAppOpsManager = (AppOpsManager) mContext.getSystemService(Context.APP_OPS_SERVICE);
         mLocationPermissionChecker = mDeps.makeLocationPermissionChecker(mContext);
         mRequestRestrictedWifiEnabled = mDeps.isAtLeastU();
-        mBackgroundFirewallChainEnabled = mDeps.isAtLeastV() && mDeps.isFeatureNotChickenedOut(
-                context, ConnectivityFlags.BACKGROUND_FIREWALL_CHAIN);
-        mUseDeclaredMethodsForCallbacksEnabled =
-                mDeps.isFeatureNotChickenedOut(context,
-                        ConnectivityFlags.USE_DECLARED_METHODS_FOR_CALLBACKS);
+        mBackgroundFirewallChainEnabled = mDeps.isAtLeastV();
         mQueueNetworkAgentEventsInSystemServer = (mDeps.isAtLeastB()
                 && mDeps.isFeatureNotChickenedOut(context,
                         ConnectivityFlags.QUEUE_NETWORK_AGENT_EVENTS_AFTER_B))
                 || mDeps.shouldQueueNetworkAgentEventsInSystemServer();
-        mSupportEarlyLinkPropertiesUpdateForVPN = mDeps.isFeatureNotChickenedOut(context,
-                ConnectivityFlags.EARLY_LINK_PROPERTIES_UPDATE_FOR_VPN);
         // registerUidFrozenStateChangedCallback is only available on U+
         mQueueCallbacksForFrozenApps = mDeps.isAtLeastU()
                 && mDeps.isFeatureNotChickenedOut(context, QUEUE_CALLBACKS_FOR_FROZEN_APPS);
@@ -2687,17 +2401,13 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 mContext, mTelephonyManager, mRequestRestrictedWifiEnabled,
                 this::handleUidCarrierPrivilegesLost, mHandler);
 
-        if (mDeps.isAtLeastU()
-                && mDeps.isFeatureNotChickenedOut(mContext, ALLOW_SATALLITE_NETWORK_FALLBACK)) {
+        if (mDeps.isAtLeastU()) {
             mAppOptInDefaultNetworkController = mDeps.makeAppOptInDefaultNetworkController(
                     mContext, this::handleUpdateAppOptInDefaultNetworkPolicies, mHandler);
         } else {
             mAppOptInDefaultNetworkController = null;
         }
-        mIsOttNetworkSlicingEnabled = (mAppOptInDefaultNetworkController != null)
-                && mDeps.isFeatureNotChickenedOut(context, ConnectivityFlags.OTT_NETWORK_SLICING);
-        mConstrainedDataSatelliteMetrics = (mAppOptInDefaultNetworkController != null)
-                && mDeps.isFeatureNotChickenedOut(mContext, CONSTRAINED_DATA_SATELLITE_METRICS);
+        mConstrainedDataSatelliteMetrics = (mAppOptInDefaultNetworkController != null);
         if (mConstrainedDataSatelliteMetrics) {
             mSatelliteCoarseUsageMetricsCollector =
                     mDeps.makeSatelliteCoarseUsageMetricsCollector(mContext);
@@ -2706,11 +2416,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
             mSatelliteCoarseUsageMetricsCollector = null;
             mDefaultNetworkRematchMetrics = null;
         }
-        if (mDeps.isFeatureNotChickenedOut(mContext, SATISFIED_BY_LOCAL_NETWORK_METRICS)) {
-            mSatisfiedByLocalNetworkMetrics =
-                    mDeps.makeSatisfiedByLocalNetworkMetrics(mContext, mHandler);
+
+        if (mDeps.isAtLeastC() && mBpfNetMaps.isL4sSupported()) {
+            mTcpMetricsLogger = mDeps.makeTcpMetricsLogger(mHandler);
         } else {
-            mSatisfiedByLocalNetworkMetrics = null;
+            mTcpMetricsLogger = null;
         }
 
         if (mDeps.flagConnectivityServiceDestroySocket()) {
@@ -2722,14 +2432,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
             mIpToNetworksMap = null;
             mAddressUpdateMonitor = null;
         }
-
-        // Enable the OEM denylist chain. {@see mNetIdToDisallowedUids}
-        try {
-            mBpfNetMaps.setChildChain(ConnectivityManager.FIREWALL_CHAIN_OEM_DENY_1, true);
-        } catch (ServiceSpecificException e) {
-            logwtf("Could not enable fw_oem_deny_1 chain", e);
-        }
-
         // To ensure uid state is synchronized with Network Policy, register for
         // NetworkPolicyManagerService events must happen prior to NetworkPolicyManagerService
         // reading existing policy from disk.
@@ -2739,7 +2441,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (!shouldTrackUidsForBlockedStatusCallbacks()) {
             mPolicyManager.registerNetworkPolicyCallback(null, mPolicyCallback);
         }
-        mPolicyManager.registerAllowedTransportsCallback(null, mAllowedTransportsCallback);
 
         final PowerManager powerManager = (PowerManager) context.getSystemService(
                 Context.POWER_SERVICE);
@@ -2817,7 +2518,20 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
         mMultinetworkPolicyTracker.start();
 
-        mDnsManager = new DnsManager(mContext, mDnsResolver);
+        mMultiPrivateDnsConfig = mDeps.isMultiPrivateDnsConfigEnabled();
+        if (mMultiPrivateDnsConfig) {
+            mDnsManager = new DnsConfigService(mContext,
+                    new DnsConfigServiceCallbacksImpl(),
+                    mHandlerThread.getLooper(),
+                    mDnsResolver,
+                    new DnsConfigService.Dependencies());
+        } else {
+            mDnsManager = new DnsManager(mContext, mDnsResolver, mDeps.makeDnsManagerDeps());
+        }
+        final String dohLibName = mDeps.isQuiche024Enabled()
+                ? BaseDnsConfigService.DOH_LIB_Q24_NAME
+                : BaseDnsConfigService.DOH_LIB_NAME;
+        mDnsManager.initializeDnsResolverUnstable(mDnsResolver, dohLibName, mDeps.useNewDnsProxy());
         registerPrivateDnsSettingsCallbacks();
 
         // This NAI is a sentinel used to offer no service to apps that are on a multi-layer
@@ -2856,8 +2570,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         mRoutingCoordinatorService =
-                new RoutingCoordinatorService(netd, this::getAllNetworks, mContext,
-                        mDeps.shouldBluetoothTetheringUseRandomAddress());
+                new RoutingCoordinatorService(netd, this::getAllNetworks, mContext);
         mMulticastRoutingCoordinatorService =
                 mDeps.makeMulticastRoutingCoordinatorService(mHandler);
 
@@ -2900,13 +2613,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         mCloseQuicConnection = mDeps.isAtLeastU()
                 && mDeps.isFeatureNotChickenedOut(context, CLOSE_QUIC_CONNECTION);
         if (mCloseQuicConnection) {
-            mQuicConnectionCloser = mDeps.makeQuicConnectionCloser(mNetworkForNetId, mHandler);
+            mQuicConnectionCloser = mDeps.makeQuicConnectionCloser(mNetworkAgentInfos, mHandler);
         } else {
             mQuicConnectionCloser = null;
         }
 
-        mUseSatelliteReportedSuspendedAndRoaming = mDeps.isFeatureNotChickenedOut(
-                context, USE_SATELLITE_REPORTED_SUSPENDED_AND_ROAMING);
         mIsAutomotiveDevice = mContext.getPackageManager().hasSystemFeature(
                 PackageManager.FEATURE_AUTOMOTIVE);
     }
@@ -3044,7 +2755,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 Settings.Global.getUriFor(
                         ConnectivitySettingsManager.INGRESS_RATE_LIMIT_BYTES_PER_SECOND),
                 EVENT_INGRESS_RATE_LIMIT_CHANGED);
-        if (BpfNetMaps.isL4sSupported()) {
+        if (mBpfNetMaps.isL4sSupported()) {
             // Watch for L4S changes.
             mSettingsObserver.observe(
                     Settings.Global.getUriFor(L4S_DEVELOPER_OPTION),
@@ -3053,8 +2764,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
     }
 
     private void registerPrivateDnsSettingsCallbacks() {
-        for (Uri uri : DnsManager.getPrivateDnsSettingsUris()) {
-            mSettingsObserver.observe(uri, EVENT_PRIVATE_DNS_SETTINGS_CHANGED);
+        // DnsConfigService watches settings changes by itself, so this is only used for DnsManager
+        if (!mMultiPrivateDnsConfig) {
+            for (Uri uri : DnsManager.getPrivateDnsSettingsUris()) {
+                mSettingsObserver.observe(uri, EVENT_PRIVATE_DNS_SETTINGS_CHANGED);
+            }
         }
     }
 
@@ -3070,43 +2784,21 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (network == null) {
             return null;
         }
-        return getNetworkAgentInfoForNetId(network.getNetId());
+        return mNetworkAgentInfos.get(network);
     }
 
     private NetworkAgentInfo getNetworkAgentInfoForNetId(int netId) {
-        synchronized (mNetworkForNetId) {
-            return mNetworkForNetId.get(netId);
-        }
+        // TODO: evaluate whether it's worth avoiding allocating a Network object here
+        // (e.g., by maintaining a SparseArray that maps netId to Network for every Network
+        // that is currently connected).
+        return mNetworkAgentInfos.get(new Network(netId));
     }
 
     // TODO: determine what to do when more than one VPN applies to |uid|.
     @Nullable
     private NetworkAgentInfo getVpnForUid(int uid) {
-        synchronized (mNetworkForNetId) {
-            for (int i = 0; i < mNetworkForNetId.size(); i++) {
-                final NetworkAgentInfo nai = mNetworkForNetId.valueAt(i);
-                if (nai.isVPN() && nai.everConnected()
-                        && nai.networkCapabilities.appliesToUid(uid)) {
-                    return nai;
-                }
-            }
-        }
-        return null;
-    }
-
-    @Nullable
-    private NetworkAgentInfo getConnectedOrConnectingVpnForUid(int uid) {
-        synchronized (mNetworkForNetId) {
-            for (int i = 0; i < mNetworkForNetId.size(); i++) {
-                final NetworkAgentInfo nai = mNetworkForNetId.valueAt(i);
-                if (nai.isVPN()
-                        && (nai.everConnected() || nai.networkInfo.isConnectedOrConnecting())
-                        && nai.networkCapabilities.appliesToUid(uid)) {
-                    return nai;
-                }
-            }
-        }
-        return null;
+        return firstNetworkAgentInfoThat(nai ->
+                nai.isVPN() && nai.everConnected() && nai.networkCapabilities.appliesToUid(uid));
     }
 
     @Nullable
@@ -3150,7 +2842,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (ignoreBlocked) {
             return false;
         }
-        if (isUidCurrentlyDisallowedByPolicy(uid)) return true;
         if (isUidBlockedByVpn(uid, mVpnBlockedUidRanges)) return true;
         final long ident = Binder.clearCallingIdentity();
         try {
@@ -3169,11 +2860,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         } finally {
             Binder.restoreCallingIdentity(ident);
         }
-    }
-
-    /** Check if UID is currently disallowed general network access based on policies. */
-    private boolean isUidCurrentlyDisallowedByPolicy(int uid) {
-        return mLastDisallowedUidsDenylist.contains(uid);
     }
 
     private void maybeLogBlockedNetworkInfo(NetworkInfo ni, int uid) {
@@ -3269,17 +2955,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     @Nullable
     private Network getActiveNetworkForUidInternal(final int uid, boolean ignoreBlocked) {
-        return getActiveNetworkForUidInternal(getVpnForUid(uid), uid, ignoreBlocked);
-    }
-
-    private Network getActiveNetworkOrConnectingVpnForUidInternal(final int uid,
-            boolean ignoreBlocked) {
-        return getActiveNetworkForUidInternal(
-                getConnectedOrConnectingVpnForUid(uid), uid, ignoreBlocked);
-    }
-
-    private Network getActiveNetworkForUidInternal(final NetworkAgentInfo vpnNai,
-            final int uid, boolean ignoreBlocked) {
+        final NetworkAgentInfo vpnNai = getVpnForUid(uid);
         if (vpnNai != null) {
             final NetworkCapabilities requiredCaps = createDefaultNetworkCapabilitiesForUid(uid);
             if (requiredCaps.satisfiedByNetworkCapabilities(vpnNai.networkCapabilities)) {
@@ -3354,7 +3030,14 @@ public class ConnectivityService extends IConnectivityManager.Stub
     @Override
     @Nullable
     public NetworkInfo getNetworkInfoForUid(Network network, int uid, boolean ignoreBlocked) {
+        // TODO(564741906): Throw UnsupportedOperationException on SDK level 38+.
         enforceAccessPermission();
+        if (uid != mDeps.getCallingUid()) {
+            // Legacy OEM DownloadProviders query network info for the requesting app's UID
+            // without holding NETWORK_STACK (b/562301891).
+            enforceNetworkStackPermissionOr(mContext,
+                    "android.permission.ACCESS_DOWNLOAD_MANAGER");
+        }
         final NetworkAgentInfo nai = getNetworkAgentInfoForNetwork(network);
         if (nai == null) return null;
         return getFilteredNetworkInfo(nai, uid, ignoreBlocked);
@@ -3396,13 +3079,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
     @NonNull
     public Network[] getAllNetworks() {
         enforceAccessPermission();
-        synchronized (mNetworkForNetId) {
-            final Network[] result = new Network[mNetworkForNetId.size()];
-            for (int i = 0; i < mNetworkForNetId.size(); i++) {
-                result[i] = mNetworkForNetId.valueAt(i).network;
-            }
-            return result;
-        }
+        final Network[] networks = mNetworkAgentInfos.keySet().toArray(new Network[0]);
+        Arrays.sort(networks, Comparator.comparingInt(Network::getNetId));
+        return networks;
     }
 
     @Override
@@ -3492,10 +3171,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
     public ConnectivityStateSample sampleConnectivityState() {
         ensureRunningOnConnectivityServiceThread();
         final ConnectivityStateSample.Builder builder = ConnectivityStateSample.newBuilder();
-        builder.setNetworkCountPerTransports(sampleNetworkCount(mNetworkAgentInfos));
-        builder.setConnectionDurationPerTransports(sampleConnectionDuration(mNetworkAgentInfos));
+        builder.setNetworkCountPerTransports(sampleNetworkCount(mNetworkAgentInfos.values()));
+        builder.setConnectionDurationPerTransports(
+                sampleConnectionDuration(mNetworkAgentInfos.values()));
         builder.setNetworkRequestCount(sampleNetworkRequestCount(mNetworkRequests.values()));
-        builder.setNetworks(sampleNetworks(mNetworkAgentInfos));
+        builder.setNetworks(sampleNetworks(mNetworkAgentInfos.values()));
         if (mConstrainedDataSatelliteMetrics) {
             builder.setSatelliteAccessInfo(sampleSatelliteAccessInfo(
                     mAppOptInDefaultNetworkController));
@@ -3504,7 +3184,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     }
 
     private static NetworkCountPerTransports sampleNetworkCount(
-            @NonNull final ArraySet<NetworkAgentInfo> nais) {
+            @NonNull final Collection<NetworkAgentInfo> nais) {
         final SparseIntArray countPerTransports = new SparseIntArray();
         for (final NetworkAgentInfo nai : nais) {
             int transports = (int) nai.networkCapabilities.getTransportTypesInternal();
@@ -3521,7 +3201,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     }
 
     private static ConnectionDurationPerTransports sampleConnectionDuration(
-            @NonNull final ArraySet<NetworkAgentInfo> nais) {
+            @NonNull final Collection<NetworkAgentInfo> nais) {
         final ConnectionDurationPerTransports.Builder builder =
                 ConnectionDurationPerTransports.newBuilder();
         for (final NetworkAgentInfo nai : nais) {
@@ -3565,7 +3245,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         return builder.build();
     }
 
-    private static NetworkList sampleNetworks(@NonNull final ArraySet<NetworkAgentInfo> nais) {
+    private static NetworkList sampleNetworks(@NonNull final Collection<NetworkAgentInfo> nais) {
         final NetworkList.Builder builder = NetworkList.newBuilder();
         for (final NetworkAgentInfo nai : nais) {
             builder.addNetworkDescription(getNetworkDescription(nai));
@@ -3598,7 +3278,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         final int uid = mDeps.getCallingUid();
         NetworkAgentInfo nai = getNetworkAgentInfoForUid(uid);
         if (nai == null) return null;
-        return linkPropertiesRestrictedForCallerPermissions(nai.linkProperties,
+        return sanitizeLinkPropertiesForCallerAndUid(nai.linkProperties,
                 Binder.getCallingPid(), uid);
     }
 
@@ -3608,7 +3288,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         NetworkAgentInfo nai = mLegacyTypeTracker.getNetworkForType(networkType);
         final LinkProperties lp = getLinkProperties(nai);
         if (lp == null) return null;
-        return linkPropertiesRestrictedForCallerPermissions(
+        return sanitizeLinkPropertiesForCallerAndUid(
                 lp, Binder.getCallingPid(), mDeps.getCallingUid());
     }
 
@@ -3618,7 +3298,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         enforceAccessPermission();
         final LinkProperties lp = getLinkProperties(getNetworkAgentInfoForNetwork(network));
         if (lp == null) return null;
-        return linkPropertiesRestrictedForCallerPermissions(
+        return sanitizeLinkPropertiesForCallerAndUid(
                 lp, Binder.getCallingPid(), mDeps.getCallingUid());
     }
 
@@ -3642,7 +3322,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (!hasAccessPermission(-1 /* pid */, uid)) {
             return null;
         }
-        return linkPropertiesRestrictedForCallerPermissions(lp, -1 /* callerPid */, uid);
+        return sanitizeLinkPropertiesForCallerAndUid(lp, -1 /* callerPid */, uid);
     }
 
     private NetworkCapabilities getNetworkCapabilitiesInternal(Network network) {
@@ -3913,10 +3593,37 @@ public class ConnectivityService extends IConnectivityManager.Stub
     }
 
     @NonNull
-    private LinkProperties linkPropertiesRestrictedForCallerPermissions(
-            LinkProperties lp, int callerPid, int callerUid) {
+    private LinkProperties sanitizeLinkPropertiesForCallerAndUid(
+            @Nullable LinkProperties lp, int callerPid, int callerUid) {
+        return sanitizeLinkPropertiesForCallerAndUid(
+                lp, callerPid, callerUid, callerUid /* asUid */);
+    }
+
+    /**
+     * Sanitizes {@link LinkProperties} for parceling to a recipient and applies UID-specific
+     * configurations (such as profile proxy overrides).
+     *
+     * <p>Note the distinction between {@code callerUid} and {@code asUid}:
+     * <ul>
+     *   <li>{@code callerPid} and {@code callerUid} represent the identity of the process that is
+     *       receiving the {@link LinkProperties} object. These are used for security/permission
+     *       checks (e.g. {@code NETWORK_SETTINGS}) to determine whether sensitive fields like
+     *       captive portal data should be redacted.</li>
+     *   <li>{@code asUid} represents the persona/app whose network connectivity is being observed.
+     *       This is used for policy resolution (e.g. looking up enterprise profile proxy overrides
+     *       via {@link IProxyTracker#getProxyForUid}).</li>
+     * </ul>
+     * For direct getter calls (e.g. {@link #getLinkProperties}), {@code callerUid} and
+     * {@code asUid} are identical. For delegated callbacks (e.g. callbacks registered via
+     * {@link ConnectivityManager#registerDefaultNetworkCallbackForUid}), {@code callerUid} is the
+     * privileged registering process (e.g. {@code SYSTEM_UID}) while {@code asUid} is the target
+     * app UID being monitored.
+     */
+    @NonNull
+    private LinkProperties sanitizeLinkPropertiesForCallerAndUid(
+            @Nullable LinkProperties lp, int callerPid, int callerUid, int asUid) {
         if (lp == null) return new LinkProperties();
-        // Note : here it would be nice to check ACCESS_NETWORK_STATE and return null, but
+        // Note : here it would be nice to check ACCESS_NETWORK_STATE and return null, but
         // this would be expensive (one more permission check every time any LP callback is
         // sent) and possibly dangerous : apps normally can't lose ACCESS_NETWORK_STATE, if
         // it happens for some reason (e.g. the package is uninstalled while CS is trying to
@@ -3925,19 +3632,30 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // Only do a permission check if sanitization is needed, to avoid unnecessary binder calls.
         final boolean needsSanitization =
                 (lp.getCaptivePortalApiUrl() != null || lp.getCaptivePortalData() != null);
+
+        final LinkProperties newLp;
         if (!needsSanitization) {
-            return new LinkProperties(lp);
+            newLp = new LinkProperties(lp);
+        } else if (hasSettingsPermission(callerPid, callerUid)) {
+            newLp = new LinkProperties(lp, true /* parcelSensitiveFields */);
+        } else {
+            newLp = new LinkProperties(lp);
+            // Sensitive fields would not be parceled anyway, but sanitize for consistency
+            // before the object gets parceled.
+            newLp.setCaptivePortalApiUrl(null);
+            newLp.setCaptivePortalData(null);
         }
 
-        if (hasSettingsPermission(callerPid, callerUid)) {
-            return new LinkProperties(lp, true /* parcelSensitiveFields */);
+        // The policy proxy override takes precedence over the per-network configuration.
+        // It is typically set by enterprise policy to restrict profile traffic.
+        // Note: Guarded by mMultiProxyEnabled to ensure legacy ProxyTracker does not inject
+        // the global proxy into LinkProperties for non-default networks.
+        final ProxyInfo overrideProxy = mMultiProxyEnabled
+                ? mProxyTracker.getProxyForUid(asUid)
+                : null;
+        if (overrideProxy != null) {
+            newLp.setHttpProxy(overrideProxy);
         }
-
-        final LinkProperties newLp = new LinkProperties(lp);
-        // Sensitive fields would not be parceled anyway, but sanitize for consistency before the
-        // object gets parceled.
-        newLp.setCaptivePortalApiUrl(null);
-        newLp.setCaptivePortalData(null);
         return newLp;
     }
 
@@ -4212,17 +3930,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
         @Override
         public void onDnsHealthEvent(final DnsHealthEventParcel event) {
-            NetworkAgentInfo nai = getNetworkAgentInfoForNetId(event.netId);
-            // Netd event only allow registrants from system. Each NetworkMonitor thread is under
-            // the caller thread of registerNetworkAgent. Thus, it's not allowed to register netd
-            // event callback for certain nai. e.g. cellular. Register here to pass to
-            // NetworkMonitor instead.
-            // TODO: Move the Dns Event to NetworkMonitor. NetdEventListenerService only allows one
-            // callback from each caller type. Need to re-factor NetdEventListenerService to allow
-            // multiple NetworkMonitor registrants.
-            if (nai != null && nai.satisfies(mDefaultRequest.mRequests.get(0))) {
-                nai.networkMonitor().notifyDnsResponse(event.healthResult);
-            }
+            ConnectivityService.this.onDnsHealthEvent(event);
         }
 
         @Override
@@ -4242,15 +3950,54 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
     }
 
+    private void onDnsHealthEvent(final DnsHealthEventParcel event) {
+        NetworkAgentInfo nai = getNetworkAgentInfoForNetId(event.netId);
+        // Netd event only allow registrants from system. Each NetworkMonitor thread is under
+        // the caller thread of registerNetworkAgent. Thus, it's not allowed to register netd
+        // event callback for certain nai. e.g. cellular. Register here to pass to
+        // NetworkMonitor instead.
+        // TODO: Move the Dns Event to NetworkMonitor. NetdEventListenerService only allows one
+        // callback from each caller type. Need to re-factor NetdEventListenerService to allow
+        // multiple NetworkMonitor registrants.
+        if (nai != null && nai.satisfies(mDefaultRequest.mRequests.get(0))) {
+            nai.networkMonitor().notifyDnsResponse(event.healthResult);
+        }
+    }
+
     @VisibleForTesting
     protected final DnsResolverUnsolicitedEventCallback mResolverUnsolEventCallback =
             new DnsResolverUnsolicitedEventCallback();
 
+    private class DnsConfigServiceCallbacksImpl implements DnsConfigService.Callbacks {
+        @Override
+        public void onPrivateDnsValidationStatusChanged(int netId) {
+            handlePrivateDnsValidationUpdate(netId, /* update= */null);
+        }
+
+        @Override
+        public void onDeviceDefaultPrivateDnsConfigChanged(@NonNull PrivateDnsConfig cfg) {
+            handlePrivateDnsSettingsChanged();
+        }
+
+        @Override
+        public void onDnsHealthEvent(@NonNull DnsHealthEventParcel event) {
+            ConnectivityService.this.onDnsHealthEvent(event);
+        }
+
+        @Override
+        public void onNat64PrefixEvent(final Nat64PrefixEventParcel event) {
+            mHandler.post(() -> handleNat64PrefixEvent(event.netId, event.prefixOperation,
+                    event.prefixAddress, event.prefixLength));
+        }
+    }
+
     private void registerDnsResolverUnsolicitedEventListener() {
-        try {
-            mDnsResolver.registerUnsolicitedEventListener(mResolverUnsolEventCallback);
-        } catch (Exception e) {
-            loge("Error registering DnsResolver unsolicited event callback: " + e);
+        if (!mMultiPrivateDnsConfig) {
+            try {
+                mDnsResolver.registerUnsolicitedEventListener(mResolverUnsolEventCallback);
+            } catch (Exception e) {
+                loge("Error registering DnsResolver unsolicited event callback: " + e);
+            }
         }
     }
 
@@ -4264,14 +4011,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
             mHandler.sendMessage(mHandler.obtainMessage(
                     EVENT_BLOCKED_REASONS_CHANGED,
                     List.of(new Pair<>(uid, blockedReasons))));
-        }
-    };
-
-    private final AllowedTransportsCallback mAllowedTransportsCallback =
-            new AllowedTransportsCallback() {
-        @Override
-        public void onUidsAllowedTransportsChanged(int[] uids, long[] allowedTransports) {
-            setUidsAllowedTransports(uids, allowedTransports);
         }
     };
 
@@ -4373,10 +4112,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
     }
 
     private void handleNetworkL4sChanged() {
-        if (!BpfNetMaps.isL4sSupported()) return;
+        if (!mBpfNetMaps.isL4sSupported()) return;
         ensureRunningOnConnectivityServiceThread();
         final int setValue = ConnectivitySettingsUtils.getL4sDeveloperOptionSetting(mContext);
-        mBpfNetMaps.setL4sEnabled((setValue == L4S_DEVELOPER_OPTION_ENABLED));
+        mBpfNetMaps.setL4sEnabled(setValue);
     }
 
     private void handleFreezeNetworkCallbacks(int[] uids, int[] frozenStates) {
@@ -4613,9 +4352,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
     public static final String ALLOW_SYSUI_CONNECTIVITY_REPORTS =
             "allow_sysui_connectivity_reports";
 
-    public static final String ALLOW_SATALLITE_NETWORK_FALLBACK =
-            "allow_satallite_network_fallback";
-
     private void enforceInternetPermission() {
         mContext.enforceCallingOrSelfPermission(
                 android.Manifest.permission.INTERNET,
@@ -4847,13 +4583,22 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
     }
 
-    private void enforceKeepalivePermission() {
+    private boolean hasKeepalivePermission() {
         if (SdkUtil.isAtLeast26Q2()) {
-            mContext.enforceCallingOrSelfPermission(KeepaliveTracker.PERMISSION,
-                    "ConnectivityService");
+            return mContext.checkCallingOrSelfPermission(KeepaliveTracker.PERMISSION)
+                    == PackageManager.PERMISSION_GRANTED;
         } else {
-            PermissionUtils.enforceAnyPermissionOf(mContext, KeepaliveTracker.PERMISSION,
-                    Manifest.permission.SCHEDULE_PRIORITIZED_ALARM);
+            return mContext.checkCallingOrSelfPermission(KeepaliveTracker.PERMISSION)
+                    == PackageManager.PERMISSION_GRANTED
+                    || mContext.checkCallingOrSelfPermission(
+                    Manifest.permission.SCHEDULE_PRIORITIZED_ALARM)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+    }
+
+    private void enforceKeepalivePermission() {
+        if (!hasKeepalivePermission()) {
+            throw new SecurityException("Keepalive permission denied");
         }
     }
 
@@ -4953,7 +4698,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     }
 
     private void maybeClearTcQdiscClsact() {
-        if (!mDeps.flagConnectivityServiceModifyQdiscClsact()) return;
+        if (!mDeps.isAtLeast26Q2()) return;
 
         final Enumeration<NetworkInterface> networkInterfaces;
         try {
@@ -5064,6 +4809,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
             mAppOptInDefaultNetworkController.start();
         }
 
+        if (mTcpMetricsLogger != null && mDeps.isAtLeastC()) {
+            mTcpMetricsLogger.start();
+        }
+
         if (mCarrierPrivilegeAuthenticator != null && SdkLevel.isAtLeastT()) {
             mCarrierPrivilegeAuthenticator.start();
         }
@@ -5078,15 +4827,12 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
         ConnectivitySampleMetricsHelper.start(mContext, mHandler,
                 CONNECTIVITY_STATE_SAMPLE, this::sampleConnectivityStateToStatsEvent);
-        if (mSatisfiedByLocalNetworkMetrics != null) {
-            mSatisfiedByLocalNetworkMetrics.start();
+
+        if (SdkLevel.isAtLeastC()) {
+            mDeps.initLoopbackEventConsumer();
         }
 
-        if (mBpfNetMaps.isLoopbackAccessMetricsEnabled()) {
-            BpfEventPoller.nativeInitLoopbackEventConsumer();
-        }
-
-        if (mLocalNetEventListener != null) {
+        if (mDeps.isAtLeast26Q2() && mLocalNetEventListener != null) {
             mLocalNetEventListener.start();
         }
 
@@ -5449,9 +5195,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (mConstrainedDataSatelliteMetrics) {
             mSatelliteCoarseUsageMetricsCollector.dump(pw);
         }
-        if (mSatisfiedByLocalNetworkMetrics != null) {
-            mSatisfiedByLocalNetworkMetrics.dump(pw);
-        }
 
         pw.println();
         pw.println("Legacy network activity:");
@@ -5470,7 +5213,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 (mMulticastRoutingCoordinatorService != null));
         pw.println("Background firewall chain enabled: " + mBackgroundFirewallChainEnabled);
         pw.println("IngressToVpnAddressFiltering: " + mIngressToVpnAddressFiltering);
-        pw.println("mIsOttNetworkSlicingEnabled: " + mIsOttNetworkSlicingEnabled);
 
         if (mIpToNetworksMap != null) {
             pw.println();
@@ -5485,6 +5227,15 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 pw.println(sb);
             }
             pw.decreaseIndent();
+        }
+        pw.println();
+        pw.println("mMultiProxyEnabled: " + mMultiProxyEnabled);
+
+        pw.println();
+        mProxyTracker.dump(pw);
+        if (mDnsManager instanceof DnsConfigService) {
+            pw.println();
+            ((DnsConfigService) mDnsManager).dump(pw);
         }
     }
 
@@ -5628,7 +5379,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
      */
     private NetworkAgentInfo[] networksSortedById() {
         NetworkAgentInfo[] networks = new NetworkAgentInfo[0];
-        networks = mNetworkAgentInfos.toArray(networks);
+        networks = mNetworkAgentInfos.values().toArray(networks);
         Arrays.sort(networks, Comparator.comparingInt(nai -> nai.network.getNetId()));
         return networks;
     }
@@ -5649,12 +5400,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         return requests;
     }
 
-    private boolean isLiveNetworkAgent(NetworkAgentInfo nai, int what) {
+    private boolean isLiveNetworkAgent(NetworkAgentInfo nai) {
         final NetworkAgentInfo officialNai = getNetworkAgentInfoForNetwork(nai.network);
         if (officialNai != null && officialNai.equals(nai)) return true;
         if (officialNai != null || VDBG) {
-            loge(eventName(what) + " - isLiveNetworkAgent found mismatched netId: " + officialNai +
-                " - " + nai);
+            loge("isLiveNetworkAgent found mismatched netId: " + officialNai + " - " + nai);
         }
         return false;
     }
@@ -5698,7 +5448,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
             // If the nai has been registered (and doesn't enqueue), it should now be
             // in the list of NAIs.
-            if (!mNetworkAgentInfos.contains(nai)) {
+            if (!isLiveNetworkAgent(nai)) {
                 // TODO : this is supposed to be impossible
                 if (VDBG) {
                     log(String.format("%s from unknown NetworkAgent", eventName(msg.what)));
@@ -5848,7 +5598,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     // Note that setLingerDuration(0) cannot be used to do this because the network
                     // could be nascent.
                     nai.clearInactivityState();
-                    if (unneeded(nai, UnneededFor.TEARDOWN)) {
+                    if (unneededAfterRematch(nai, UnneededFor.TEARDOWN)) {
                         Log.d(TAG, nai.toShortString()
                                 + " marked awaiting replacement is unneeded, tearing down instead");
                         teardownUnneededNetwork(nai);
@@ -5956,8 +5706,20 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 }
                 case EVENT_PRIVATE_DNS_CONFIG_RESOLVED: {
                     if (nai == null) break;
-
-                    updatePrivateDns(nai, (PrivateDnsConfig) msg.obj);
+                    final PrivateDnsConfig cfg = (PrivateDnsConfig) msg.obj;
+                    final PrivateDnsConfig currentConfig =
+                            mDnsManager.getPrivateDnsConfig(nai.network);
+                    // Don't overwrite DnsManager's Private DNS Config with the one that just
+                    // validated. The config should only be changed to a new mode and hostname when
+                    // the settings change or a network connects. Validation should only update the
+                    // ephemeral properties of the config (e.g., IP addresses).
+                    if (currentConfig.areSettingsSameAs(cfg)) {
+                        updatePrivateDns(nai, cfg);
+                    } else {
+                        logw("Ignoring stale private DNS config resolved: " + cfg
+                                + ", current network config: "
+                                + currentConfig);
+                    }
                     break;
                 }
                 case EVENT_CAPPORT_DATA_CHANGED: {
@@ -6097,7 +5859,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     return false;
                 case NetworkAgentInfo.EVENT_NETWORK_LINGER_COMPLETE: {
                     NetworkAgentInfo nai = (NetworkAgentInfo) msg.obj;
-                    if (nai != null && isLiveNetworkAgent(nai, msg.what)) {
+                    if (nai != null && isLiveNetworkAgent(nai)) {
                         handleLingerComplete(nai);
                     }
                     break;
@@ -6300,7 +6062,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // in order to restart a validation pass from within netd.
         final PrivateDnsConfig cfg = mDnsManager.getPrivateDnsConfig();
         if (cfg.inOpportunisticMode()) {
-            updateDnses(nai.linkProperties, null, nai.network.getNetId());
+            mDnsManager.forceRestartPrivateDnsValidation(nai.network.netId);
         }
     }
 
@@ -6332,22 +6094,27 @@ public class ConnectivityService extends IConnectivityManager.Stub
     }
 
     private void updatePrivateDns(NetworkAgentInfo nai, PrivateDnsConfig newCfg) {
-        mDnsManager.updatePrivateDns(nai.network, newCfg);
-        updateDnses(nai.linkProperties, null, nai.network.getNetId());
+        // DnsConfigService is the source of these updates so this is only used for DnsManager
+        if (!mMultiPrivateDnsConfig) {
+            ((DnsManager) mDnsManager).onPrivateDnsConfigChanged(
+                    nai.network, nai.linkProperties, newCfg);
+        }
     }
 
-    private void handlePrivateDnsValidationUpdate(PrivateDnsValidationUpdate update) {
-        NetworkAgentInfo nai = getNetworkAgentInfoForNetId(update.netId);
+    private void handlePrivateDnsValidationUpdate(int netId, PrivateDnsValidationUpdate update) {
+        NetworkAgentInfo nai = getNetworkAgentInfoForNetId(netId);
         if (nai == null) {
             return;
         }
-        mDnsManager.updatePrivateDnsValidation(update);
+        if (update != null) {
+            ((DnsManager) mDnsManager).onPrivateDnsValidationUpdated(update);
+        }
         handleUpdateLinkProperties(nai, new LinkProperties(nai.linkProperties));
     }
 
     private void handleNat64PrefixEvent(int netId, int operation, String prefixAddress,
             int prefixLength) {
-        NetworkAgentInfo nai = mNetworkForNetId.get(netId);
+        NetworkAgentInfo nai = getNetworkAgentInfoForNetId(netId);
         if (nai == null) return;
 
         log(String.format("NAT64 prefix changed on netId %d: operation=%d, %s/%d",
@@ -6391,7 +6158,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             if (DBG) log("Unsetting inactive " + nai.toShortString());
             nai.unsetInactive();
             logNetworkEvent(nai, NetworkEvent.NETWORK_UNLINGER);
-        } else if (unneeded(nai, UnneededFor.LINGER) && nai.getInactivityExpiry() > 0) {
+        } else if (unneededAfterRematch(nai, UnneededFor.LINGER) && nai.getInactivityExpiry() > 0) {
             if (DBG) {
                 final int lingerTime = (int) (nai.getInactivityExpiry() - now);
                 log("Setting inactive " + nai.toShortString() + " for " + lingerTime + "ms");
@@ -6405,7 +6172,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     private void handleNetworkAgentRegistered(Message msg) {
         final NetworkAgentInfo nai = (NetworkAgentInfo) msg.obj;
-        if (!mNetworkAgentInfos.contains(nai)) {
+        if (!isLiveNetworkAgent(nai)) {
             return;
         }
 
@@ -6413,19 +6180,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
             if (VDBG) log("NetworkAgent registered");
         } else {
             loge("Error connecting NetworkAgent");
-            mNetworkAgentInfos.remove(nai);
-            if (nai != null) {
-                final boolean wasDefault = isDefaultNetwork(nai);
-                synchronized (mNetworkForNetId) {
-                    mNetworkForNetId.remove(nai.network.getNetId());
-                    mNetIdToAllowlist.remove(nai.network.getNetId());
-                    mNetIdToDisallowedUids.remove(nai.network.getNetId());
-                }
-                updateDisallowedUidsForNetwork(nai);
-                mNetIdManager.releaseNetId(nai.network.getNetId());
-                // Just in case.
-                mLegacyTypeTracker.remove(nai, wasDefault);
-            }
+            mNetworkAgentInfos.remove(nai.network);
+            final boolean wasDefault = isDefaultNetwork(nai);
+            mNetIdManager.releaseNetId(nai.network.getNetId());
+            // Just in case.
+            mLegacyTypeTracker.remove(nai, wasDefault);
         }
     }
 
@@ -6439,10 +6198,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 // but other local agents (tethering, P2P) require this to function.
                 || (caps.hasCapability(NET_CAPABILITY_LOCAL_NETWORK)
                 && !caps.hasTransport(TRANSPORT_THREAD));
-    }
-
-    private boolean shouldUpdateLinkPropertiesEarlyForVPNNetwork(@NonNull NetworkAgentInfo nai) {
-        return mSupportEarlyLinkPropertiesUpdateForVPN && nai.isVPN();
     }
 
     private boolean shouldCreateNativeNetwork(@NonNull NetworkAgentInfo nai,
@@ -6497,7 +6252,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     private void disconnectAndDestroyNetwork(NetworkAgentInfo nai) {
         ensureRunningOnConnectivityServiceThread();
 
-        if (!mNetworkAgentInfos.contains(nai)) return;
+        if (!isLiveNetworkAgent(nai)) return;
 
         if (DBG) {
             log(nai.toShortString() + " disconnected, was satisfying " + nai.numNetworkRequests());
@@ -6561,7 +6316,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
             }
             updateAllVpnForDelegateUid(oldDelegateBypassUids, newDelegateBypassUids);
         }
-        mNetworkAgentInfos.remove(nai);
+        // Remove the NetworkAgent, but don't mark the netId as
+        // available until we've told netd to delete it below.
+        mNetworkAgentInfos.remove(nai.network);
         if (mDeps.isShortNetworkSuspensionEnforced(mContext)) {
             // Remove the message to disconnect the network if it's in suspended state for too long,
             // this is to allow the system to reclaim the memory associated with this NAI earlier,
@@ -6569,14 +6326,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
             mHandler.removeMessages(EVENT_TIMEOUT_NETWORK_SUSPENDED, nai);
         }
         nai.clatd.update();
-        synchronized (mNetworkForNetId) {
-            // Remove the NetworkAgent, but don't mark the netId as
-            // available until we've told netd to delete it below.
-            mNetworkForNetId.remove(nai.network.getNetId());
-            mNetIdToAllowlist.remove(nai.network.getNetId());
-            mNetIdToDisallowedUids.remove(nai.network.getNetId());
-        }
-        updateDisallowedUidsForNetwork(nai);
         propagateUnderlyingNetworkCapabilities(nai.network);
         // Update allowed network lists in netd. This should be called after removing nai
         // from mNetworkAgentInfos.
@@ -6766,7 +6515,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             }
             mNetd.networkCreate(config);
             mDnsResolver.createNetworkCache(nai.network.getNetId());
-            mDnsManager.updateCapabilitiesForNetwork(nai.network.getNetId(),
+            mDnsManager.onCapabilitiesChanged(nai.network.getNetId(),
                     nai.networkCapabilities);
             return true;
         } catch (RemoteException | ServiceSpecificException e) {
@@ -6886,7 +6635,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
         handleRegisterNetworkRequest(nri);
     }
 
-    private void handleRegisterNetworkRequest(@NonNull final NetworkRequestInfo nri) {
+    @VisibleForTesting
+    void handleRegisterNetworkRequest(@NonNull final NetworkRequestInfo nri) {
         handleRegisterNetworkRequests(Collections.singleton(nri));
     }
 
@@ -6896,6 +6646,16 @@ public class ConnectivityService extends IConnectivityManager.Stub
             mNetworkRequestInfoLogs.log("REGISTER " + nri);
             checkNrisConsistency(nri);
             for (final NetworkRequest req : nri.mRequests) {
+                if (req.isRequest()) {
+                    // Any request coming from an app or another system component will have
+                    // gone through #requestNetwork and will already have been checked, so if
+                    // this throws it must mean the request has been created in this same
+                    // stack frame by ConnectivityService.
+                    // The intention of checking this is to make sure that ConnectivityService
+                    // never files a request with requestable capabilities directly, e.g. inside
+                    // a multi-layer request.
+                    ensureRequestableCapabilities(req.networkCapabilities);
+                }
                 mNetworkRequests.put(req, nri);
                 // TODO: Consider update signal strength for other types.
                 if (req.isListen()) {
@@ -6954,17 +6714,27 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
     }
 
-    // Determines whether the network is the best (or could become the best, if it validated), for
-    // none of a particular type of NetworkRequests. The type of NetworkRequests considered depends
-    // on the value of reason:
-    //
-    // - UnneededFor.TEARDOWN: non-listen NetworkRequests. If a network is unneeded for this reason,
-    //   then it should be torn down.
-    // - UnneededFor.LINGER: foreground NetworkRequests. If a network is unneeded for this reason,
-    //   then it should be lingered.
-    private boolean unneeded(NetworkAgentInfo nai, UnneededFor reason) {
+    /*
+     * Determines whether the network is the best (or could become the best, if it validated), for
+     * none of a particular type of NetworkRequests. The type of NetworkRequests considered depends
+     * on the value of reason:
+     *
+     * - UnneededFor.TEARDOWN: non-listen NetworkRequests. If a network is unneeded for this reason,
+     *   then it should be torn down.
+     * - UnneededFor.LINGER: foreground NetworkRequests. If a network is unneeded for this reason,
+     *   then it should be lingered.
+     *
+     * This must only be called in a clean rematched state.
+     */
+    private boolean unneededAfterRematch(NetworkAgentInfo nai, UnneededFor reason) {
         ensureRunningOnConnectivityServiceThread();
 
+        // Networks that never connected or inactive (lingered) are not eligible for being torn
+        // down or lingered.
+        // VPN are not request-driven and are not subject to this logic.
+        // Networks whose providers have a special reason to keep up even if not requested (e.g.
+        // handover, local networks) are never unneeded.
+        // Note that destroyed networks are eligible.
         if (!nai.everConnected() || nai.isVPN() || nai.isInactive()
                 || nai.getScore().getKeepConnectedReason() != NetworkScore.KEEP_CONNECTED_NONE) {
             return false;
@@ -6993,77 +6763,46 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 continue;
             }
 
-            if (isNetworkPotentialBest(nai, nri)) {
+            if (shouldNetworkBeKeptProspectivelyForAlreadyRematchedNri(nai, nri)) {
                 return false;
             }
         }
         return true;
     }
 
-    private boolean isNetworkPotentialBest(
+    /**
+     * Returns whether a network should be kept in case it satisfies this NRI in the future
+     *
+     * Given a Network and an NRI, find out this network might become the best for this NRI if
+     * it validates. This catches two important cases:
+     *  1. Unvalidated cellular will not be reaped when unvalidated WiFi is currently satisfying
+     *     the request. This is desirable when cellular ends up validating but WiFi does not.
+     *  2. Unvalidated WiFi will not be reaped when validated cellular is currently satisfying
+     *     the request. This is desirable when WiFi ends up validating and out scoring cellular.
+     *
+     * Note that the decision to keep a network prospectively for an NRI depends on whether a
+     * better network already fulfills it. As such, the NRI must have been rematched for this
+     * method to return useful results.
+     */
+    private boolean shouldNetworkBeKeptProspectivelyForAlreadyRematchedNri(
             @NonNull final NetworkAgentInfo candidate, @NonNull final NetworkRequestInfo nri) {
-        // While destroyed network sometimes satisfy requests (including occasionally newly
-        // satisfying requests), *potential* satisfiers are networks that might beat a current
-        // champion if they validate. As such, a destroyed network is never a potential satisfier,
-        // because it's never a good idea to keep a destroyed network in case it validates.
-        // For example, declaring it a potential satisfier would keep an unvalidated destroyed
-        // candidate after it's been replaced by another unvalidated network.
-        if (candidate.isDestroyed()) return false;
+        // - A validated network by definition can't beat the champion "when it validates",
+        //   and checking this here is a lot cheaper than calling mightBeat.
+        // - A destroyed network might satisfy requests (including newly filed requests) but
+        //   are never kept propsectively.
+        if (candidate.isValidated() || candidate.isDestroyed()) return false;
 
-        for (final NetworkRequest req : nri.mRequests) {
-            // If the active request is of a type that does not cause the network to be kept up,
-            // the network cannot be a potential satisfier: even if there are requests after this
-            // request in the list, they cannot become the active request, and therefore, cannot
-            // cause this network to be kept up.
-            // Note that this determination can only be made after evaluating previous requests in
-            // the array, because those requests might make the network a potential satisfier even
-            // if they are not currently active (e.g., they might currently be satisfied by another
-            // network with a higher score than this one).
-            if (!req.isRequest() && nri.getActiveRequest() == req) {
-                return false;
-            }
-            // If the network does not satisfy the active request, then it can never become the
-            // satisfier for this multilayer request.
-            // - The network cannot have satisfied an earlier request in the list, because
-            //   otherwise that request would be the active request: the first request in
-            //   a multilayer request to be satisfied is always the active request.
-            // - Even if the network satisfies later requests in the list, they cannot become the
-            //   active request, and therefore, cannot cause this network to be kept up.
-            if (!candidate.satisfies(req) && nri.getActiveRequest() == req) {
-                return false;
-            }
+        // If there is no active request, then the network can't satisfy this NRI (or it would
+        // already).
+        // If a non-request type is being satisfied e.g. a listen opportunistically satisfying
+        // this NRI, then don't keep the network prospectively : even if the network beat the
+        // champion for this listen when it validates, the listen would not keep it up.
+        final NetworkRequest active = nri.getActiveRequest();
+        if (null == active || !active.isRequest()) return false;
 
-            // This request type does not cause the network to be kept up and therefore does not
-            // cause the network to be a potential satisfier. Later requests in the list might.
-            if (!req.isRequest()) continue;
-
-            // The network can never be a potential satisfier for the request because it does not
-            // satisfy it. Later requests in the list might.
-            if (!candidate.satisfies(req)) continue;
-
-            // This request could cause the network to be kept up if and only if it could become the
-            // best network for the request by validating.
-            // Note that this network can't already be the best for this request, or it would be the
-            // current satisfier. Because this code is only called if the candidate network is
-            // satisfying zero requests, there are only two cases here:
-            // - The request is not being satisfied by any network (i.e., getActiveRequest() is not
-            //   this request).
-            // - The request is satisfied by another network and this network might (or might not)
-            //   beat it by validating.
-            // Note that this catches two important cases:
-            // 1. Unvalidated cellular will not be reaped when unvalidated WiFi
-            //    is currently satisfying the request.  This is desirable when
-            //    cellular ends up validating but WiFi does not.
-            // 2. Unvalidated WiFi will not be reaped when validated cellular
-            //    is currently satisfying the request.  This is desirable when
-            //    WiFi ends up validating and out scoring cellular.
-            if (req != nri.getActiveRequest()) return true;
-
-            final NetworkAgentInfo champion = nri.getSatisfier();
-            return mNetworkRanker.mightBeat(req, champion, candidate.getValidatedScoreable());
-        }
-
-        return false;
+        // This network could satisfy the active request. Can it beat the current champion ?
+        final NetworkAgentInfo champion = nri.getSatisfier();
+        return mNetworkRanker.mightBeat(active, champion, candidate.getValidatedScoreable());
     }
 
     private NetworkRequestInfo getNriForAppRequest(
@@ -7242,7 +6981,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             if (updateInactivityState(nai, now)) {
                 notifyNetworkLosing(nai, now);
             }
-            if (unneeded(nai, UnneededFor.TEARDOWN)) {
+            if (unneededAfterRematch(nai, UnneededFor.TEARDOWN)) {
                 if (DBG) log("no live requests for " + nai.toShortString() + "; disconnecting");
                 teardownUnneededNetwork(nai);
             } else {
@@ -7293,8 +7032,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // Create a copy instead of iterating over the set so |op| is allowed to disconnect any
         // number of networks (which removes it from mNetworkAgentInfos). The copy is cheap
         // because there are at most a handful of NetworkAgents connected at any given time.
-        final NetworkAgentInfo[] nais = new NetworkAgentInfo[mNetworkAgentInfos.size()];
-        mNetworkAgentInfos.toArray(nais);
+        final NetworkAgentInfo[] nais =
+                mNetworkAgentInfos.values().toArray(new NetworkAgentInfo[0]);
         for (NetworkAgentInfo nai : nais) {
             op.accept(nai);
         }
@@ -7311,10 +7050,30 @@ public class ConnectivityService extends IConnectivityManager.Stub
      * @return whether {@code condition} returned true for any network
      */
     private boolean anyNetworkAgentInfo(final Predicate<NetworkAgentInfo> condition) {
-        for (int i = mNetworkAgentInfos.size() - 1; i >= 0; i--) {
-            if (condition.test(mNetworkAgentInfos.valueAt(i))) return true;
+        for (final NetworkAgentInfo nai : mNetworkAgentInfos.values()) {
+            if (condition.test(nai)) return true;
         }
         return false;
+    }
+
+    /**
+     * Check whether the specified condition is true for any network and return the first matched
+     * network.
+     *
+     * This method will stop evaluating as soon as the condition returns true for any network.
+     * The order of iteration is not contractual.
+     *
+     * @param condition the condition to verify. This method must not modify the set of networks in
+     *                  any way.
+     * @return the first NetworkAgentInfo that satisfies the condition, or null if none do.
+     */
+    @Nullable
+    private NetworkAgentInfo firstNetworkAgentInfoThat(
+            final Predicate<NetworkAgentInfo> condition) {
+        for (final NetworkAgentInfo nai : mNetworkAgentInfos.values()) {
+            if (condition.test(nai)) return nai;
+        }
+        return null;
     }
 
     private RequestInfoPerUidCounter getRequestCounter(NetworkRequestInfo nri) {
@@ -7525,7 +7284,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         forEachNetworkAgentInfo(vpnNai -> {
             if (!vpnNai.isVPN()) return;
             updateVpnFiltering(vpnNai.linkProperties, vpnNai.linkProperties, vpnNai,
-                    oldDelegateBypassUids, newDelegateBypassUids, false);
+                    oldDelegateBypassUids, newDelegateBypassUids);
         });
     }
 
@@ -8128,8 +7887,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     handlePrivateDnsSettingsChanged();
                     break;
                 case EVENT_PRIVATE_DNS_VALIDATION_UPDATE:
-                    handlePrivateDnsValidationUpdate(
-                            (PrivateDnsValidationUpdate) msg.obj);
+                    final PrivateDnsValidationUpdate update = (PrivateDnsValidationUpdate) msg.obj;
+                    handlePrivateDnsValidationUpdate(update.netId, update);
                     break;
                 case EVENT_BLOCKED_REASONS_CHANGED:
                     handleBlockedReasonsChanged((List) msg.obj);
@@ -8199,6 +7958,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     break;
                 case EVENT_GLOBAL_PROXY_CHANGED:
                     handleGlobalProxyChanged((boolean) msg.obj);
+                    break;
+                case EVENT_SET_PROFILE_PROXY_CONFIG:
+                    handleSetProfileProxyConfig((ProfileProxyConfigParams) msg.obj);
                     break;
             }
         }
@@ -8430,17 +8192,20 @@ public class ConnectivityService extends IConnectivityManager.Stub
      */
     @Override
     public ProxyInfo getProxyForNetwork(Network network) {
-        final ProxyInfo globalProxy = mProxyTracker.getGlobalProxy();
-        if (globalProxy != null) return globalProxy;
+        final int uid = mDeps.getCallingUid();
+        final ProxyInfo policyProxy = mProxyTracker.getProxyForUid(uid);
+        if (policyProxy != null) {
+            return policyProxy;
+        }
+
         if (network == null) {
             // Get the network associated with the calling UID.
-            final Network activeNetwork = getActiveNetworkForUidInternal(mDeps.getCallingUid(),
-                    true);
+            final Network activeNetwork = getActiveNetworkForUidInternal(uid, true);
             if (activeNetwork == null) {
                 return null;
             }
             return getLinkPropertiesProxyInfo(activeNetwork);
-        } else if (mDeps.queryUserAccess(mDeps.getCallingUid(), network, this)) {
+        } else if (mDeps.queryUserAccess(uid, network, this)) {
             // Don't call getLinkProperties() as it requires ACCESS_NETWORK_STATE permission, which
             // caller may not have.
             return getLinkPropertiesProxyInfo(network);
@@ -8497,6 +8262,16 @@ public class ConnectivityService extends IConnectivityManager.Stub
         return mProxyTracker.getGlobalProxy();
     }
 
+    @Override
+    @Nullable
+    // Network stack permissions (or any other permissions that are not granted to 3P apps) can't
+    // be enforced here as this is called by app processes via ContextualPacProxySelector.
+    // MultiPacService enforces caller permissions on restricted IPC methods internally.
+    public IBinder getMultiPacServiceBinder() {
+        // TODO(b/524182541): figure out if we need to enforce any 3P apps permissions here.
+        return mProxyTracker.getMultiPacServiceBinder();
+    }
+
     private void handlePacProxyServiceStarted(@Nullable Network net, @Nullable ProxyInfo proxy) {
         mProxyTracker.updateDefaultNetworkState(net, proxy);
         final NetworkAgentInfo nai = getDefaultNetwork();
@@ -8516,13 +8291,16 @@ public class ConnectivityService extends IConnectivityManager.Stub
     // when any network changes proxy.
     // TODO: Remove usage of broadcast extras as they are deprecated and not applicable in a
     // multi-network world where an app might be bound to a non-default network.
-    private void updateProxy(@NonNull Network network, @NonNull LinkProperties newLp,
+    private void updateProxy(@NonNull NetworkAgentInfo nai, @NonNull LinkProperties newLp,
             @Nullable LinkProperties oldLp) {
         ProxyInfo newProxyInfo = newLp.getHttpProxy();
         ProxyInfo oldProxyInfo = oldLp == null ? null : oldLp.getHttpProxy();
 
         if (!ProxyTracker.proxyInfoEqual(newProxyInfo, oldProxyInfo)) {
-            mProxyTracker.updateNetworkProxy(network, newProxyInfo, oldProxyInfo);
+            mProxyTracker.updateNetworkProxy(nai.network, newProxyInfo, oldProxyInfo);
+            if (mMultiProxyEnabled) {
+                notifyNetworkCallbacks(nai, CALLBACK_PROXY_CHANGED);
+            }
         }
     }
 
@@ -8795,12 +8573,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
             final boolean curMetered = nai.networkCapabilities.isMetered();
             maybeNotifyNetworkBlocked(nai, curMetered, curMetered,
                     mVpnBlockedUidRanges, newVpnBlockedUidRanges);
-
-            if (nai.isVPN()) {
-                Set<Integer> delegateBypassUids = getAllCaptivePortalDelegateUids();
-                updateVpnFiltering(nai.linkProperties, nai.linkProperties, nai, delegateBypassUids,
-                        delegateBypassUids, true /* force */);
-            }
         });
 
         mVpnBlockedUidRanges = newVpnBlockedUidRanges;
@@ -8916,9 +8688,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         updateProfileAllowedNetworks();
         final List<PackageInfo> apps = mContext.getPackageManager()
                 .getInstalledPackagesAsUser(GET_PERMISSIONS, user.getIdentifier());
-        if (mPermissionMonitor.useBroadcastReceiveHelper()) {
-            mPermissionMonitor.onUserAddedWithInstalledPackageList(user, apps);
-        }
+        mPermissionMonitor.onUserAddedWithInstalledPackageList(user, apps);
         if (mAppOptInDefaultNetworkController != null) {
             mAppOptInDefaultNetworkController.onUserAddedWithInstalledPackageList(user, apps);
         }
@@ -8935,9 +8705,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (mOemNetworkPreferences.getNetworkPreferences().size() > 0) {
             handleSetOemNetworkPreference(mOemNetworkPreferences, null);
         }
-        if (mPermissionMonitor.useBroadcastReceiveHelper()) {
-            mPermissionMonitor.onUserRemoved(user);
-        }
+        mPermissionMonitor.onUserRemoved(user);
         if (mAppOptInDefaultNetworkController != null) {
             mAppOptInDefaultNetworkController.onUserRemoved(user);
         }
@@ -8947,9 +8715,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     @Override
     public void onPackageAdded(@NonNull final String packageName, final int uid) {
         handlePackageChanged(packageName);
-        if (mPermissionMonitor.useBroadcastReceiveHelper()) {
-            mPermissionMonitor.onPackageAdded(packageName, uid);
-        }
+        mPermissionMonitor.onPackageAdded(packageName, uid);
         if (mAppOptInDefaultNetworkController != null) {
             mAppOptInDefaultNetworkController.onPackageAdded(packageName, uid);
         }
@@ -8958,9 +8724,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
     @Override
     public void onPackageRemoved(@NonNull final String packageName, final int uid) {
         handlePackageChanged(packageName);
-        if (mPermissionMonitor.useBroadcastReceiveHelper()) {
-            mPermissionMonitor.onPackageRemoved(packageName, uid);
-        }
+        mPermissionMonitor.onPackageRemoved(packageName, uid);
         if (mAppOptInDefaultNetworkController != null) {
             mAppOptInDefaultNetworkController.onPackageRemoved(packageName, uid);
         }
@@ -8973,9 +8737,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     @Override
     public void onExternalApplicationsAvailable(@Nullable String[] pkgList) {
-        if (mPermissionMonitor.useBroadcastReceiveHelper()) {
-            mPermissionMonitor.onExternalApplicationsAvailable(pkgList);
-        }
+        mPermissionMonitor.onExternalApplicationsAvailable(pkgList);
         if (mAppOptInDefaultNetworkController != null) {
             mAppOptInDefaultNetworkController.onExternalApplicationsAvailable((pkgList));
         }
@@ -9408,6 +9170,16 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     // Network just appeared and disappeared while the app was frozen.
                     ignoreThisCallback = queue.hasCallback(netId, CALLBACK_AVAILABLE);
                     queue.removeCallbacksForNetId(netId);
+                    // For requests satisfied by individual networks (not LISTEN), if the request
+                    // was satisfied when frozen and suppressing this transient network leaves the
+                    // queue empty, ensure CALLBACK_LOST for the pre-freeze network
+                    // (mMatchedNetIdWhenFrozen) is queued so the app receives onLost when unfrozen.
+                    final boolean shouldRestorePreFreezeLost = ignoreThisCallback
+                            && queue.length() == 0
+                            && mMatchedNetIdWhenFrozen != NETID_UNSET;
+                    if (shouldRestorePreFreezeLost) {
+                        queue.addCallback(mMatchedNetIdWhenFrozen, CALLBACK_LOST);
+                    }
                     break;
                 case CALLBACK_AVAILABLE:
                     if (mSatisfier != null) {
@@ -9436,6 +9208,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 case CALLBACK_LOCAL_NETWORK_INFO_CHANGED:
                 case CALLBACK_BLK_CHANGED:
                     ignoreThisCallback = queue.hasCallback(netId, CALLBACK_AVAILABLE);
+                    break;
+                case CALLBACK_PROXY_CHANGED:
+                    // No special suppression logic is needed for proxy changes.
+                    // The default behavior below removes any previous proxy callbacks for the
+                    // same network ID before adding the new one.
                     break;
                 default:
                     Log.wtf(TAG, "Unexpected callback type: "
@@ -9517,8 +9294,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         boolean isCallbackOverridden(int callbackId) {
-            return !mUseDeclaredMethodsForCallbacksEnabled
-                    || (mDeclaredMethodsFlags & (1 << callbackId)) != 0;
+            return (mDeclaredMethodsFlags & (1 << callbackId)) != 0;
         }
 
         /**
@@ -9622,6 +9398,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         flags = maybeAppendDeclaredMethod(flags, CALLBACK_LOCAL_NETWORK_INFO_CHANGED,
                 "LOCALINF", sb);
         flags = maybeAppendDeclaredMethod(flags, CALLBACK_RESERVED, "RES", sb);
+        flags = maybeAppendDeclaredMethod(flags, CALLBACK_PROXY_CHANGED, "PROXY", sb);
         if (flags != 0) {
             sb.append("|0x").append(Integer.toHexString(flags));
         }
@@ -9804,11 +9581,17 @@ public class ConnectivityService extends IConnectivityManager.Stub
         return true;
     }
 
+    private static int clearProxyChangedFlag(int flags) {
+        return flags & ~(1 << CALLBACK_PROXY_CHANGED);
+    }
+
     @Override
     public NetworkRequest requestNetwork(int asUid, NetworkCapabilities networkCapabilities,
             int reqTypeInt, Messenger messenger, int timeoutMs, final IBinder binder,
             int legacyType, int callbackFlags, @NonNull String callingPackageName,
             @Nullable String callingAttributionTag, int declaredMethodsFlag) {
+        final boolean isProxyCallback =
+                declaredMethodsFlag == ((1 << CALLBACK_PROXY_CHANGED) | (1 << CALLBACK_LOST));
         if (declaredMethodsFlag == 0) {
             // This could happen if raw binder calls are used to call the previous overload of
             // requestNetwork, as missing int arguments in a binder call end up as 0
@@ -9821,7 +9604,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             // comment in ConnectivityManager which sets the flag to DECLARED_METHODS_ALL).
             Log.wtf(TAG, "requestNetwork called without declaredMethodsFlag from "
                     + callingPackageName);
-            declaredMethodsFlag = DECLARED_METHODS_ALL;
+            declaredMethodsFlag = clearProxyChangedFlag(DECLARED_METHODS_ALL);
         }
         if (legacyType != TYPE_NONE && !hasNetworkStackPermission()) {
             if (isTargetSdkAtleast(Build.VERSION_CODES.M, mDeps.getCallingUid(),
@@ -9843,6 +9626,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         } catch (ArrayIndexOutOfBoundsException e) {
             throw new IllegalArgumentException("Unsupported request type " + reqTypeInt);
         }
+
         switch (reqType) {
             case TRACK_DEFAULT:
                 // If the request type is TRACK_DEFAULT, the passed {@code networkCapabilities}
@@ -9850,7 +9634,12 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 // calling app). This allows callers to keep track of the default network.
                 networkCapabilities = copyDefaultNetworkCapabilitiesForUid(
                         defaultNc, asUid, callingUid, callingPackageName);
-                enforceAccessPermission();
+                if (!isProxyCallback) {
+                    // The access network permission check is skipped for proxy callbacks because
+                    // they only receive Network and ProxyInfo objects. This is required for
+                    // per-network proxy support.
+                    enforceAccessPermission();
+                }
                 break;
             case TRACK_SYSTEM_DEFAULT:
                 enforceSettingsOrSetupWizardOrUseRestrictedNetworksPermission();
@@ -9915,14 +9704,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
         final NetworkRequest networkRequest = new NetworkRequest(networkCapabilities, legacyType,
                 nextNetworkRequestId(), reqType);
         final NetworkRequestInfo nri = getNriToRegister(
-                asUid, networkRequest, messenger, binder, callbackFlags,
-                callingAttributionTag, declaredMethodsFlag);
+                asUid, networkRequest, messenger, mDeps.interceptCallbackBinder(binder),
+                callbackFlags, callingAttributionTag, declaredMethodsFlag);
         if (DBG) log("requestNetwork for " + nri);
-        if (mSatisfiedByLocalNetworkMetrics != null) {
-            // This has to be called before sending NRI to the handler thread,
-            // in case it is concurrently modified on the handler thread.
-            mSatisfiedByLocalNetworkMetrics.logRequest(networkRequest, asUid);
-        }
         trackUidAndRegisterNetworkRequest(EVENT_REGISTER_NETWORK_REQUEST, nri);
         if (timeoutMs > 0) {
             mHandler.sendMessageDelayed(mHandler.obtainMessage(EVENT_TIMEOUT_NETWORK_REQUEST,
@@ -10060,13 +9844,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
     @Override
     public boolean requestBandwidthUpdate(Network network) {
         enforceAccessPermission();
-        NetworkAgentInfo nai = null;
         if (network == null) {
             return false;
         }
-        synchronized (mNetworkForNetId) {
-            nai = mNetworkForNetId.get(network.getNetId());
-        }
+        NetworkAgentInfo nai = mNetworkAgentInfos.get(network);
         if (nai != null) {
             nai.onBandwidthUpdateRequested();
             synchronized (mBandwidthRequests) {
@@ -10142,9 +9923,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         NetworkRequestInfo nri = new NetworkRequestInfo(callingUid, networkRequest, operation,
                 callingAttributionTag);
         if (DBG) log("pendingRequest for " + nri);
-        if (mSatisfiedByLocalNetworkMetrics != null) {
-            mSatisfiedByLocalNetworkMetrics.logRequest(networkRequest, callingUid);
-        }
         trackUidAndRegisterNetworkRequest(EVENT_REGISTER_NETWORK_REQUEST_WITH_INTENT, nri);
         return networkRequest;
     }
@@ -10261,10 +10039,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
             @NetworkCallback.Flag int callbackFlags,
             @NonNull String callingPackageName, @NonNull String callingAttributionTag,
             int declaredMethodsFlag) {
+        declaredMethodsFlag = clearProxyChangedFlag(declaredMethodsFlag);
         if (declaredMethodsFlag == 0) {
             Log.wtf(TAG, "listenForNetwork called without declaredMethodsFlag from "
                     + callingPackageName);
-            declaredMethodsFlag = DECLARED_METHODS_ALL;
+            declaredMethodsFlag = clearProxyChangedFlag(DECLARED_METHODS_ALL);
         }
         final int callingUid = mDeps.getCallingUid();
         if (!hasWifiNetworkListenPermission(networkCapabilities)) {
@@ -10288,13 +10067,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 NetworkRequest.Type.LISTEN);
         NetworkRequestInfo nri =
                 new NetworkRequestInfo(callingUid, Collections.singletonList(networkRequest),
-                        networkRequest, messenger, binder, callbackFlags,
-                        callingAttributionTag, declaredMethodsFlag);
+                        networkRequest, messenger, mDeps.interceptCallbackBinder(binder),
+                        callbackFlags, callingAttributionTag, declaredMethodsFlag);
         if (VDBG) log("listenForNetwork for " + nri);
 
-        if (mSatisfiedByLocalNetworkMetrics != null) {
-            mSatisfiedByLocalNetworkMetrics.logRequest(networkRequest, callingUid);
-        }
         trackUidAndRegisterNetworkRequest(EVENT_REGISTER_NETWORK_LISTENER, nri);
         return networkRequest;
     }
@@ -10324,9 +10100,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 callingAttributionTag);
         if (VDBG) log("pendingListenForNetwork for " + nri);
 
-        if (mSatisfiedByLocalNetworkMetrics != null) {
-            mSatisfiedByLocalNetworkMetrics.logRequest(networkRequest, callingUid);
-        }
         trackUidAndRegisterNetworkRequest(EVENT_REGISTER_NETWORK_LISTENER_WITH_INTENT, nri);
     }
 
@@ -10444,20 +10217,20 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
     }
 
-    // NOTE: Accessed on multiple threads, must be synchronized on itself.
-    @GuardedBy("mNetworkForNetId")
-    private final SparseArray<NetworkAgentInfo> mNetworkForNetId = new SparseArray<>();
-    // NOTE: Accessed on multiple threads, synchronized with mNetworkForNetId.
-    // An entry is first reserved with NetIdManager, prior to being added to mNetworkForNetId, so
+    // NOTE: Accessed on multiple threads.
+    // An entry is first reserved with NetIdManager, prior to being added to mNetworkAgentInfos, so
     // there may not be a strict 1:1 correlation between the two.
     private final NetIdManager mNetIdManager;
 
     // Tracks all NetworkAgents that are currently registered.
-    // NOTE: Only should be accessed on ConnectivityServiceThread, except dump().
-    // Code iterating over this set is recommended to use forAllNetworkAgentInfos(), which allows
-    // code within the loop to disconnect networks during iteration without causing null pointer or
-    // OOB exceptions.
-    private final ArraySet<NetworkAgentInfo> mNetworkAgentInfos = new ArraySet<>();
+    // NOTE: Read from multiple threads, but must only be modified on the ConnectivityService
+    // handler thread.
+    // Code iterating over this map is recommended to use the helper methods
+    // forEachNetworkAgentInfo(), anyNetworkAgentInfo(), or firstNetworkAgentInfoThat().
+    // forEachNetworkAgentInfo() iterates over a snapshot of the values. This ensures
+    // deterministic iteration even if networks are disconnected or added during the loop.
+    private final ConcurrentHashMap<Network, NetworkAgentInfo> mNetworkAgentInfos =
+            new ConcurrentHashMap<>();
 
     // UID ranges for users that are currently blocked by VPNs.
     // This array is accessed and iterated on multiple threads without holding locks, so its
@@ -10690,25 +10463,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         return mDefaultRequest.mSatisfier;
     }
 
+    @Nullable
     private NetworkAgentInfo getDefaultNetworkForUid(final int uid) {
-        NetworkRequestInfo highestPriorityNri = mDefaultRequest;
-        for (final NetworkRequestInfo nri : mDefaultNetworkRequests) {
-            // Currently, all network requests will have the same uids therefore checking the first
-            // one is sufficient. If/when uids are tracked at the nri level, this can change.
-            final Set<UidRange> uids = nri.mRequests.get(0).networkCapabilities.getUidRanges();
-            if (null == uids) {
-                continue;
-            }
-            for (final UidRange range : uids) {
-                if (range.contains(uid)) {
-                    if (nri.hasHigherOrderThan(highestPriorityNri)) {
-                        highestPriorityNri = nri;
-                    }
-                }
-            }
-        }
-        if (!highestPriorityNri.isBeingSatisfied()) return null;
-        return highestPriorityNri.getSatisfier();
+        final NetworkRequestInfo nri = getDefaultRequestTrackingUid(uid);
+        if (!nri.isBeingSatisfied()) return null;
+        return nri.getSatisfier();
     }
 
     @Nullable
@@ -10761,6 +10520,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             @Nullable LocalNetworkConfig localNetworkConfig,
             NetworkAgentConfig networkAgentConfig,
             int providerId) {
+        Objects.requireNonNull(na, "networkAgent must not be null");
         Objects.requireNonNull(networkInfo, "networkInfo must not be null");
         Objects.requireNonNull(linkProperties, "linkProperties must not be null");
         Objects.requireNonNull(networkCapabilities, "networkCapabilities must not be null");
@@ -10861,10 +10621,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 nai.getDeclaredCapabilitiesSanitized(mCarrierPrivilegeAuthenticator)));
         processLinkPropertiesFromAgent(nai, nai.linkProperties);
 
-        mNetworkAgentInfos.add(nai);
-        synchronized (mNetworkForNetId) {
-            mNetworkForNetId.put(nai.network.getNetId(), nai);
-        }
+        mNetworkAgentInfos.put(nai.network, nai);
 
         try {
             networkMonitor.start();
@@ -10878,7 +10635,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         nai.notifyRegistered(networkMonitor);
         NetworkInfo networkInfo = nai.networkInfo;
         updateNetworkInfo(nai, networkInfo);
-        updateDisallowedUidsForNetwork(nai);
         maybeUpdateVpnUids(nai, null, nai.networkCapabilities);
         nai.processEnqueuedMessages(mTrackerHandler::handleMessage);
     }
@@ -11054,19 +10810,13 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // the LinkProperties for the network are accurate.
         networkAgent.clatd.fixupLinkProperties(oldLp, newLp);
 
-        final boolean anyIfaceChanges =
-                updateInterfaces(newLp, oldLp, netId, networkAgent);
-
-        // If any interface names changed, ensure VPN filtering is updated so that ingress filtering
-        // uses the most up-to-date allowed interface.
-        final boolean shouldForceUpdateVpnFiltering = networkAgent.isVPN() && anyIfaceChanges;
+        updateInterfaces(newLp, oldLp, netId, networkAgent);
 
         // update filtering rules, need to happen after the interface update so netd knows about the
         // new interface (the interface name -> index map becomes initialized)
         if (networkAgent.isVPN()) {
             Set<Integer> delegateBypassUids = getAllCaptivePortalDelegateUids();
-            updateVpnFiltering(newLp, oldLp, networkAgent, delegateBypassUids, delegateBypassUids,
-                    shouldForceUpdateVpnFiltering);
+            updateVpnFiltering(newLp, oldLp, networkAgent, delegateBypassUids, delegateBypassUids);
         }
 
         updateIngressToVpnAddressFiltering(newLp, oldLp, networkAgent);
@@ -11082,17 +10832,23 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         updateRoutes(newLp, oldLp, netId);
-        updateDnses(newLp, oldLp, netId);
+        updateDnsManagerLinkProperties(newLp, netId);
         // Make sure LinkProperties represents the latest private DNS status.
-        // This does not need to be done before updateDnses because the
+        // This does not need to be done before updateDnsManagerLinkProperties because the
         // LinkProperties are not the source of the private DNS configuration.
-        // updateDnses will fetch the private DNS configuration from DnsManager.
-        mDnsManager.updatePrivateDnsStatus(netId, newLp);
+        // updateDnsManagerLinkProperties will fetch the private DNS configuration from DnsManager.
+        // Note this modifies the same LinkProperties instance that DnsManager received in
+        // updateDnsManagerLinkProperties, but not fields that DnsManager uses itself.
+        mDnsManager.updatePrivateDnsStatus(netId, newLp, Process.myUid());
 
-        if (isDefaultNetwork(networkAgent)) {
-            mProxyTracker.updateDefaultNetworkState(networkAgent.network, newLp.getHttpProxy());
-        } else if (networkAgent.everConnected()) {
-            updateProxy(networkAgent.network, newLp, oldLp);
+        // TODO: Move this logic down and merge it with the multi-proxy block once
+        // ProxyInfo#equals is updated to compare all fields.
+        if (!mMultiProxyEnabled) {
+            if (isDefaultNetwork(networkAgent)) {
+                mProxyTracker.updateDefaultNetworkState(networkAgent.network, newLp.getHttpProxy());
+            } else if (networkAgent.everConnected()) {
+                updateProxy(networkAgent, newLp, oldLp);
+            }
         }
 
         updateWakeOnLan(newLp);
@@ -11108,6 +10864,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
             synchronized (networkAgent) {
                 networkAgent.linkProperties = newLp;
             }
+
+            if (mMultiProxyEnabled && networkAgent.everConnected()) {
+                updateProxy(networkAgent, newLp, oldLp);
+            }
+
             // Start or stop DNS64 detection and 464xlat according to network state.
             networkAgent.clatd.update();
             // Notify NSS when relevant events happened. Currently, NSS only cares about
@@ -11222,6 +10983,19 @@ public class ConnectivityService extends IConnectivityManager.Stub
         updateLinkProperties(nai, new LinkProperties(nai.linkProperties), null);
     }
 
+    private String getL4sEgressProgram(@NonNull String iface, @NonNull NetworkAgentInfo nai)
+            throws IOException {
+        final boolean isEthernet = mDeps.isEthernet(iface);
+        final NetworkCapabilities nc = nai.networkCapabilities;
+
+        if (mDeps.l4sEnableAutomaticModeFlag() && nc.hasCapability(NET_CAPABILITY_INTERNET)
+                && nc.hasTransport(TRANSPORT_CELLULAR)) {
+            return isEthernet ? BPF_L4S_EGRESS_AUTO_ETH_PROG : BPF_L4S_EGRESS_AUTO_RAWIP_PROG;
+        } else {
+            return isEthernet ? BPF_L4S_EGRESS_ETH_PROG : BPF_L4S_EGRESS_RAWIP_PROG;
+        }
+    }
+
     private void maybeAttachL4sEgressProgram(@NonNull String iface, @NonNull NetworkAgentInfo nai) {
         if (!mBpfNetMaps.isL4sSupported()) return;
 
@@ -11235,9 +11009,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         try {
-            final String progPath = mDeps.isEthernet(iface)
-                    ? BPF_L4S_EGRESS_ETH_PROG
-                    : BPF_L4S_EGRESS_RAWIP_PROG;
             // tc filter add dev .. egress prio 6 protocol ip bpf object-pinned /sys/fs/bpf/...
             // direct-action
             mDeps.attachBpfProgram(
@@ -11245,7 +11016,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                     false /* ingress */,
                     PRIO_L4S,
                     (short) ETH_P_ALL,
-                    progPath);
+                    getL4sEgressProgram(iface, nai));
         } catch (IOException e) {
             Log.e(TAG, "Failed to attach L4S program to " + iface + ": " + e);
             return;
@@ -11254,7 +11025,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     private void maybeModifyQdiscClsact(
             @NonNull String iface, @NonNull NetworkAgentInfo nai, Boolean add) {
-        if (!mDeps.flagConnectivityServiceModifyQdiscClsact()) return;
+        if (!mDeps.isAtLeast26Q2()) return;
         // The clsact attaching of v4- tun interface is triggered by ClatdCoordinator::maybeStartBpf
         // because the clat is started before the v4- interface is added to the network and the
         // clat startup needs to add {in, e}gress filters.
@@ -11377,8 +11148,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
     }
 
-    /** Return whether there were any added or removed interface names. */
-    private boolean updateInterfaces(final @NonNull LinkProperties newLp,
+    private void updateInterfaces(final @NonNull LinkProperties newLp,
             final @Nullable LinkProperties oldLp, final int netId,
             final @NonNull NetworkAgentInfo nai) {
         final CompareResult<String> interfaceDiff = new CompareResult<>(
@@ -11423,7 +11193,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 mBpfNetMaps.removeLocalNetHostAllowlistForInterface(ifIndex);
             }
         }
-        return !(interfaceDiff.added.isEmpty() && interfaceDiff.removed.isEmpty());
     }
 
     private boolean shouldApplyLnp(@Nullable LinkProperties lp, boolean hasGlobalProxy) {
@@ -11455,8 +11224,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
         // The maps are available only after 25Q2 release
         // Skip this for restricted networks on automotive devices until we have a way to identify
-        // vehicle networks which should be exempt from LNP.
-        if (!mDeps.isAtLeastB() || shouldSkipLnpOnAutomotive(nai)) {
+        // vehicle networks which should be exempt from LNP, and for app-specific networks.
+        if (!mDeps.isAtLeastB()
+                || shouldSkipLnpOnAutomotive(nai)
+                || shouldSkipLnpOnAppSpecificNetwork(nai)) {
             return;
         }
 
@@ -11610,7 +11381,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
      * otherwise.
      */
     private List<IpPrefix> getLocalNetworkPrefixes(final LinkProperties lp) {
-        if (lp == null || !mDeps.isLnpDeveloperOptInEnabled()) {
+        if (lp == null) {
             return new ArrayList<>();
         }
 
@@ -11676,6 +11447,12 @@ public class ConnectivityService extends IConnectivityManager.Stub
         return false;
     }
 
+    private static boolean isInvalidIpv6UnspecifiedSubnet(final IpPrefix prefix) {
+        return prefix.getAddress() instanceof Inet6Address
+                && prefix.getAddress().isAnyLocalAddress()
+                && prefix.getPrefixLength() == 64;
+    }
+
     /**
      * Adds list of prefixes(addresses) to local network access map.
      * @param iface interface name
@@ -11687,6 +11464,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (!mDeps.isAtLeastB()) return;
 
         for (IpPrefix prefix : prefixes) {
+            if (isInvalidIpv6UnspecifiedSubnet(prefix)) {
+                continue;
+            }
             // Add local dnses allow rule To BpfMap before adding the block rule for prefix
             addLocalDnsesToBpfMap(iface, prefix, lp);
             /*
@@ -11717,6 +11497,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (!mDeps.isAtLeastB()) return;
 
         for (IpPrefix prefix : prefixes) {
+            if (isInvalidIpv6UnspecifiedSubnet(prefix)) {
+                continue;
+            }
             // The reasoning for prefix length is explained in addLocalAddressesToBpfMap()
             final int prefixLengthConstant = (prefix.isIPv4() ? (32 + 96) : 32);
             mBpfNetMaps.removeLocalNetAccess(prefixLengthConstant
@@ -11884,21 +11667,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 || !routeDiff.updated.isEmpty();
     }
 
-    private void updateDnses(@NonNull LinkProperties newLp, @Nullable LinkProperties oldLp,
-            int netId) {
-        if (oldLp != null && newLp.isIdenticalDnses(oldLp)) {
-            return;  // no updating necessary
-        }
-
-        if (DBG) {
-            final Collection<InetAddress> dnses = newLp.getDnsServers();
-            log("Setting DNS servers for network " + netId + " to " + dnses);
-        }
+    private void updateDnsManagerLinkProperties(@NonNull LinkProperties newLp, int netId) {
         try {
-            mDnsManager.noteDnsServersForNetwork(netId, newLp);
-            mDnsManager.flushVmDnsCache();
+            mDnsManager.onLinkPropertiesChanged(netId, newLp);
         } catch (Exception e) {
-            loge("Exception in setDnsConfigurationForNetwork: " + e);
+            loge("Exception in DnsManager#onLinkPropertiesChanged", e);
         }
     }
 
@@ -11930,7 +11703,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     private void updateVpnFiltering(@NonNull LinkProperties newLp, @Nullable LinkProperties oldLp,
             @NonNull NetworkAgentInfo nai, Set<Integer> oldDelegateBypassUids,
-            Set<Integer> newDelegateBypassUids, boolean force) {
+            Set<Integer> newDelegateBypassUids) {
         final String oldIface = getVpnIsolationInterface(nai, nai.networkCapabilities, oldLp);
         final String newIface = getVpnIsolationInterface(nai, nai.networkCapabilities, newLp);
         final boolean wasFiltering = requiresVpnAllowRule(nai, oldLp, oldIface);
@@ -11941,7 +11714,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             return;
         }
 
-        if (!force && Objects.equals(oldIface, newIface) && (wasFiltering == needsFiltering)
+        if (Objects.equals(oldIface, newIface) && (wasFiltering == needsFiltering)
                 && oldDelegateBypassUids.equals(newDelegateBypassUids)) {
             // Nothing changed.
             return;
@@ -11960,14 +11733,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
         if (wasFiltering) {
             mPermissionMonitor.onVpnUidRangesRemoved(oldIface, ranges, vpnAppUid,
                     oldDelegateBypassUids);
-            mPermissionMonitor.updateVpnLockdownUidInterfaceRules(oldLp.getInterfaceName(), ranges,
-                    vpnAppUid, oldDelegateBypassUids, false /* add */);
         }
         if (needsFiltering) {
             mPermissionMonitor.onVpnUidRangesAdded(newIface, ranges, vpnAppUid,
                     newDelegateBypassUids);
-            mPermissionMonitor.updateVpnLockdownUidInterfaceRules(newLp.getInterfaceName(), ranges,
-                    vpnAppUid, newDelegateBypassUids, true /* add */);
         }
     }
 
@@ -11991,7 +11760,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
      */
     private Set<Pair<InetAddress, String>> generateIngressDiscardRules(
             @NonNull final NetworkAgentInfo nai, @Nullable final LinkProperties lp) {
-        Set<NetworkAgentInfo> nais = new ArraySet<>(mNetworkAgentInfos);
+        Set<NetworkAgentInfo> nais = new ArraySet<>(mNetworkAgentInfos.values());
+        // nai might have disconnected and been removed from nais
         nais.add(nai);
         // Determine how many networks each IP address is currently configured on.
         // Ingress rules are added only for IP addresses that are configured on single interface.
@@ -12211,8 +11981,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
         // TODO : remove this once all factories are updated to send NOT_SUSPENDED and NOT_ROAMING
         if (!newNc.hasTransport(TRANSPORT_CELLULAR)
-                && !(mUseSatelliteReportedSuspendedAndRoaming
-                     && newNc.hasTransport(TRANSPORT_SATELLITE))) {
+                && !newNc.hasTransport(TRANSPORT_SATELLITE)) {
             newNc.addCapability(NET_CAPABILITY_NOT_SUSPENDED);
             newNc.addCapability(NET_CAPABILITY_NOT_ROAMING);
         }
@@ -12317,9 +12086,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         updateNetworkPermissions(nai, newNc);
         final NetworkCapabilities prevNc = nai.getAndSetNetworkCapabilities(newNc);
 
-        if (prevNc != null && (!prevNc.equalsUids(newNc) || !prevNc.equalsTransportTypes(newNc))) {
-            updateDisallowedUidsForNetwork(nai);
-        }
         maybeUpdateVpnUids(nai, prevNc, newNc);
         updateAllowedUids(nai, prevNc, newNc);
         nai.updateScoreForNetworkAgentUpdate();
@@ -12358,9 +12124,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // This network might have been underlying another network. Propagate its capabilities.
         propagateUnderlyingNetworkCapabilities(nai.network);
 
-        if (meteredChanged || !newNc.equalsTransportTypes(prevNc)) {
-            mDnsManager.updateCapabilitiesForNetwork(nai.network.getNetId(), newNc);
-        }
+        mDnsManager.onCapabilitiesChanged(nai.network.getNetId(), newNc);
 
         maybeSendProxyBroadcast(nai, prevNc, newNc);
     }
@@ -12726,16 +12490,10 @@ public class ConnectivityService extends IConnectivityManager.Stub
             if (wasFiltering && !prevRanges.isEmpty()) {
                 mPermissionMonitor.onVpnUidRangesRemoved(oldIface, prevRanges,
                         prevNc.getOwnerUid(), getAllCaptivePortalDelegateUids());
-                mPermissionMonitor.updateVpnLockdownUidInterfaceRules(
-                        nai.linkProperties.getInterfaceName(), prevRanges, prevNc.getOwnerUid(),
-                        getAllCaptivePortalDelegateUids(), false /* add */);
             }
             if (shouldFilter && !newRanges.isEmpty()) {
                 mPermissionMonitor.onVpnUidRangesAdded(newIface, newRanges, newNc.getOwnerUid(),
                         getAllCaptivePortalDelegateUids());
-                mPermissionMonitor.updateVpnLockdownUidInterfaceRules(
-                        nai.linkProperties.getInterfaceName(), newRanges, newNc.getOwnerUid(),
-                        getAllCaptivePortalDelegateUids(), true /* add */);
             }
         } catch (Exception e) {
             // Never crash!
@@ -12745,9 +12503,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     private void updateAllowedUids(@NonNull NetworkAgentInfo nai,
             @Nullable NetworkCapabilities prevNc, @Nullable NetworkCapabilities newNc) {
-        if (!nai.isVPN()) {
-            updateAllowedUidsForNetwork(nai);
-        }
         // In almost all cases both NC code for empty access UIDs. return as fast as possible.
         final boolean prevEmpty = null == prevNc || prevNc.getAllowedUidsNoCopy().isEmpty();
         final boolean newEmpty = null == newNc || newNc.getAllowedUidsNoCopy().isEmpty();
@@ -12788,7 +12543,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             @NonNull LinkProperties newLp) {
         ensureRunningOnConnectivityServiceThread();
 
-        if (!mNetworkAgentInfos.contains(nai)) {
+        if (!isLiveNetworkAgent(nai)) {
             // Ignore updates for disconnected networks
             return;
         }
@@ -12955,8 +12710,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
                                 nri.mPid, nri.mUid, nrForCallback.getRequestorPackageName(),
                                 nri.mCallingAttributionTag);
                 putParcelable(bundle, nc);
-                putParcelable(bundle, linkPropertiesRestrictedForCallerPermissions(
-                        networkAgent.linkProperties, nri.mPid, nri.mUid));
+                putParcelable(bundle, sanitizeLinkPropertiesForCallerAndUid(
+                        networkAgent.linkProperties, nri.mPid, nri.mUid, nri.mAsUid));
                 // The local network info is often null, so can't use the static putParcelable
                 // method here.
                 bundle.putParcelable(LocalNetworkInfo.class.getSimpleName(),
@@ -12974,8 +12729,13 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 break;
             }
             case CALLBACK_IP_CHANGED: {
-                putParcelable(bundle, linkPropertiesRestrictedForCallerPermissions(
-                        networkAgent.linkProperties, nri.mPid, nri.mUid));
+                putParcelable(bundle, sanitizeLinkPropertiesForCallerAndUid(
+                        networkAgent.linkProperties, nri.mPid, nri.mUid, nri.mAsUid));
+                break;
+            }
+            case CALLBACK_PROXY_CHANGED: {
+                final ProxyInfo proxy = getProxyForUidAndNai(nri.mAsUid, networkAgent);
+                bundle.putParcelable(ProxyInfo.class.getSimpleName(), proxy);
                 break;
             }
             case CALLBACK_BLK_CHANGED: {
@@ -13070,7 +12830,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // must be no other active linger timers, and we must stop lingering.
         oldNetwork.clearInactivityState();
 
-        if (unneeded(oldNetwork, UnneededFor.TEARDOWN)) {
+        if (unneededAfterRematch(oldNetwork, UnneededFor.TEARDOWN)) {
             // Tear the network down.
             teardownUnneededNetwork(oldNetwork);
         } else {
@@ -13084,7 +12844,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         for (final NetworkRequestInfo defaultRequestInfo : mDefaultNetworkRequests) {
             final NetworkReassignment.RequestReassignment reassignment =
                     changes.getReassignment(defaultRequestInfo);
-            if (null == reassignment) {
+            if (null == reassignment || reassignment.mOldNetwork == reassignment.mNewNetwork) {
                 continue;
             }
             // reassignment only contains those instances where the satisfying network changed.
@@ -13104,7 +12864,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         for (final NetworkRequestInfo defaultRequestInfo : mDefaultNetworkRequests) {
             final NetworkReassignment.RequestReassignment reassignment =
                     changes.getReassignment(defaultRequestInfo);
-            if (null == reassignment) {
+            if (null == reassignment || reassignment.mOldNetwork == reassignment.mNewNetwork) {
                 continue;
             }
             mDefaultNetworkRematchMetrics.addEvent(defaultRequestInfo,
@@ -13155,7 +12915,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
         mProxyTracker.updateDefaultNetworkState(
                 null != newDefaultNetwork ? newDefaultNetwork.network : null,
                 null != newDefaultNetwork ? newDefaultNetwork.linkProperties.getHttpProxy() : null);
-        resetHttpProxyForNonDefaultNetwork(oldDefaultNetwork);
+        if (!mMultiProxyEnabled) {
+            resetHttpProxyForNonDefaultNetwork(oldDefaultNetwork);
+        }
         updateTcpBufferSizes(null != newDefaultNetwork
                 ? newDefaultNetwork.linkProperties.getTcpBufferSizes() : null);
         notifyIfacesChangedForNetworkStats();
@@ -13188,7 +12950,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         } catch (RemoteException | ServiceSpecificException e) {
             loge("Exception setting app default network", e);
         }
-        updateUidDefaultNetworkRules(newDefaultNetwork);
     }
 
     /**
@@ -13274,7 +13035,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
         } catch (RemoteException | ServiceSpecificException e) {
             loge("Exception setting default network :" + e);
         }
-        updateUidDefaultNetworkRules(newDefaultNetwork);
     }
 
     private void processListenRequests(@NonNull final NetworkAgentInfo nai) {
@@ -13400,6 +13160,15 @@ public class ConnectivityService extends IConnectivityManager.Stub
             @Nullable final NetworkAgentInfo previousSatisfier,
             @Nullable final NetworkAgentInfo newSatisfier,
             final long now) {
+        if (previousSatisfier == newSatisfier && null != newSatisfier
+                && mNoServiceNetwork != newSatisfier) {
+            // The same network matched a different request in the same NRI. This has no visible
+            // external impact, just update the caches.
+            previousSatisfier.removeRequest(previousRequest.requestId);
+            newSatisfier.addRequest(newRequest);
+            nri.setSatisfier(newSatisfier, newRequest);
+            return;
+        }
         if (null != newSatisfier && mNoServiceNetwork != newSatisfier) {
             if (VDBG) log("rematch for " + newSatisfier.toShortString());
             if (null != previousRequest && null != previousSatisfier) {
@@ -13491,7 +13260,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 // Remove default networking if disallowed for managed default requests.
                 bestNetwork = mNoServiceNetwork;
             }
-            if (nri.getSatisfier() != bestNetwork) {
+            if (nri.getSatisfier() != bestNetwork || nri.mActiveRequest != bestRequest) {
                 // bestNetwork may be null if no network can satisfy this request.
                 changes.addRequestReassignment(new NetworkReassignment.RequestReassignment(
                         nri, nri.mActiveRequest, bestRequest, nri.getSatisfier(), bestNetwork));
@@ -13548,7 +13317,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
     private void applyNetworkReassignment(@NonNull final NetworkReassignment changes,
             final long now) {
-        final Collection<NetworkAgentInfo> nais = mNetworkAgentInfos;
+        final Collection<NetworkAgentInfo> nais = mNetworkAgentInfos.values();
 
         // Since most of the time there are only 0 or 1 background networks, it would probably
         // be more efficient to just use an ArrayList here. TODO : measure performance
@@ -13622,6 +13391,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // before LegacyTypeTracker sends legacy broadcasts
         for (final NetworkReassignment.RequestReassignment event :
                 changes.getRequestReassignments()) {
+            if (event.mOldNetwork == event.mNewNetwork) {
+                continue;
+            }
             if (null != event.mNewNetwork) {
                 notifyNetworkAvailable(event.mNewNetwork, event.mNetworkRequestInfo);
             } else {
@@ -13675,7 +13447,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
         // Tear down all unneeded networks.
         forEachNetworkAgentInfo(nai -> {
-            if (unneeded(nai, UnneededFor.TEARDOWN)) {
+            if (unneededAfterRematch(nai, UnneededFor.TEARDOWN)) {
                 if (nai.getInactivityExpiry() > 0) {
                     // This network has active linger timers and no requests, but is not
                     // lingering. Linger it.
@@ -13954,7 +13726,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             // For VPNs, this must be done before the capabilities are updated, because as soon as
             // that happens, UIDs are routed to the network.
             if (shouldCreateNetworksImmediately(networkAgent.getCapsNoCopy())
-                    || shouldUpdateLinkPropertiesEarlyForVPNNetwork(networkAgent)) {
+                    || networkAgent.isVPN()) {
                 applyInitialLinkProperties(networkAgent);
             }
 
@@ -13967,7 +13739,6 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 updateCapabilitiesForNetwork(networkAgent);
             }
             networkAgent.onNetworkCreated();
-            updateDisallowedUidsForNetwork(networkAgent);
             updateAllowedUids(networkAgent, null, networkAgent.networkCapabilities);
             updateProfileAllowedNetworks();
         }
@@ -13981,7 +13752,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
             handlePerNetworkPrivateDnsConfig(networkAgent, mDnsManager.getPrivateDnsConfig());
             if (!(shouldCreateNetworksImmediately(networkAgent.getCapsNoCopy())
-                    || shouldUpdateLinkPropertiesEarlyForVPNNetwork(networkAgent))) {
+                    || networkAgent.isVPN())) {
                 applyInitialLinkProperties(networkAgent);
             } else {
                 // The network was created when the agent registered, and the LinkProperties are
@@ -13992,7 +13763,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 // If something depends on both LinkProperties and connected state, it should be in
                 // this method as well.
                 networkAgent.clatd.update();
-                updateProxy(networkAgent.network, networkAgent.linkProperties, null);
+                updateProxy(networkAgent, networkAgent.linkProperties, null);
             }
 
             // If a rate limit has been configured and is applicable to this network (network
@@ -14124,6 +13895,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         }
 
         callCallbackForRequest(nri, nai, CALLBACK_AVAILABLE, getBlockedState(nai, nri.mAsUid));
+        if (mMultiProxyEnabled) {
+            // The proxy callback is sent independently because, unlike the onAvailable sequence, it
+            // does not require the ACCESS_NETWORK_STATE permission.
+            callCallbackForRequest(nri, nai, CALLBACK_PROXY_CHANGED, 0);
+        }
     }
 
     // Notify the requests on this NAI that the network is now lingered.
@@ -14370,6 +14146,9 @@ public class ConnectivityService extends IConnectivityManager.Stub
     public void startNattKeepalive(Network network, int intervalSeconds,
             ISocketKeepaliveCallback cb, String srcAddr, int srcPort, String dstAddr) {
         enforceKeepalivePermission();
+        final int pid = Binder.getCallingPid();
+        final int uid = Binder.getCallingUid();
+        final boolean privileged = true;
         mKeepaliveTracker.startNattKeepalive(
                 getNetworkAgentInfoForNetwork(network), null /* fd */,
                 intervalSeconds, cb, srcAddr, srcPort, dstAddr, NattSocketKeepalive.NATT_PORT,
@@ -14377,19 +14156,32 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 // false and set the underpinned network to null because there is no way and no
                 // plan to configure automaticOnOffKeepalives or underpinnedNetwork in this
                 // deprecated method.
-                false /* automaticOnOffKeepalives */, null /* underpinnedNetwork */);
+                false /* automaticOnOffKeepalives */, null /* underpinnedNetwork */,
+                pid, uid, privileged);
     }
 
     @Override
     public void startNattKeepaliveWithFd(Network network, ParcelFileDescriptor pfd, int resourceId,
             int intervalSeconds, ISocketKeepaliveCallback cb, String srcAddr,
             String dstAddr, boolean automaticOnOffKeepalives, Network underpinnedNetwork) {
+        final int pid = Binder.getCallingPid();
+        final int uid = Binder.getCallingUid();
+        final boolean privileged = hasKeepalivePermission();
+        final FileDescriptor fd = pfd != null ? pfd.getFileDescriptor() : null;
+        if (fd == null && !privileged) {
+            try {
+                cb.onError(SocketKeepalive.ERROR_INVALID_SOCKET);
+            } catch (RemoteException e) {
+                // ignore
+            }
+            return;
+        }
         try {
-            final FileDescriptor fd = pfd.getFileDescriptor();
             mKeepaliveTracker.startNattKeepalive(
                     getNetworkAgentInfoForNetwork(network), fd, resourceId,
                     intervalSeconds, cb, srcAddr, dstAddr, NattSocketKeepalive.NATT_PORT,
-                    automaticOnOffKeepalives, underpinnedNetwork);
+                    automaticOnOffKeepalives, underpinnedNetwork,
+                    pid, uid, privileged);
         } finally {
             // FileDescriptors coming from AIDL calls must be manually closed to prevent leaks.
             // startNattKeepalive calls Os.dup(fd) before returning, so we can close immediately.
@@ -14404,9 +14196,21 @@ public class ConnectivityService extends IConnectivityManager.Stub
             ISocketKeepaliveCallback cb) {
         try {
             enforceKeepalivePermission();
-            final FileDescriptor fd = pfd.getFileDescriptor();
+            final int pid = Binder.getCallingPid();
+            final int uid = Binder.getCallingUid();
+            final boolean privileged = true;
+            final FileDescriptor fd = pfd != null ? pfd.getFileDescriptor() : null;
+            if (fd == null) {
+                try {
+                    cb.onError(SocketKeepalive.ERROR_INVALID_SOCKET);
+                } catch (RemoteException e) {
+                    // ignore
+                }
+                return;
+            }
             mKeepaliveTracker.startTcpKeepalive(
-                    getNetworkAgentInfoForNetwork(network), fd, intervalSeconds, cb);
+                    getNetworkAgentInfoForNetwork(network), fd, intervalSeconds, cb,
+                    pid, uid, privileged);
         } finally {
             // FileDescriptors coming from AIDL calls must be manually closed to prevent leaks.
             // startTcpKeepalive calls Os.dup(fd) before returning, so we can close immediately.
@@ -14665,8 +14469,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
                         Intent updateIntent =
                                 new Intent(ConfigUpdate.ACTION_UPDATE_CT_LOGS)
                                         .setPackage(mContext.getPackageName());
-                        if ("delete".equals(getNextArg())) {
+                        final String nextArg = getNextArg();
+                        if ("delete".equals(nextArg)) {
                             updateIntent.putExtra("delete", true);
+                        } else if ("mock".equals(nextArg)) {
+                            updateIntent.putExtra("mock", true);
                         }
                         mContext.sendBroadcast(updateIntent);
                         return 0;
@@ -14752,7 +14559,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
             pw.println("    Set the allow bit in FIREWALL_CHAIN_BACKGROUND for the given uid.");
             pw.println("  get-background-networking-enabled-for-uid [uid]");
             pw.println("    Get the allow bit in FIREWALL_CHAIN_BACKGROUND for the given uid.");
-            pw.println("  log-list-update");
+            pw.println("  log-list-update [update|mock]");
             pw.println("    Triggers an update of the CT log list.");
             if (Build.isDebuggable()) {
                 pw.println("  set-debug-fallback-network-for-uid [uid] [transport]");
@@ -15074,15 +14881,12 @@ public class ConnectivityService extends IConnectivityManager.Stub
 
         // Once registered, provide ConnectivityReports for matching Networks
         final List<NetworkAgentInfo> matchingNetworks = new ArrayList<>();
-        synchronized (mNetworkForNetId) {
-            for (int i = 0; i < mNetworkForNetId.size(); i++) {
-                final NetworkAgentInfo nai = mNetworkForNetId.valueAt(i);
-                // Connectivity Diagnostics rejects multilayer requests at registration hence get(0)
-                if (nai.satisfies(nri.mRequests.get(0))) {
-                    matchingNetworks.add(nai);
-                }
+        forEachNetworkAgentInfo(nai -> {
+            // Connectivity Diagnostics rejects multilayer requests at registration hence get(0)
+            if (nai.satisfies(nri.mRequests.get(0))) {
+                matchingNetworks.add(nai);
             }
-        }
+        });
         for (final NetworkAgentInfo nai : matchingNetworks) {
             final ConnectivityReport report = nai.getConnectivityReport();
             if (report == null) {
@@ -16053,6 +15857,121 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 new Pair<>(preferenceList, listener)));
     }
 
+    @Override
+    public void setProfileProxyConfig(@NonNull UserHandle profile,
+            @Nullable ProfileProxyConfig proxyConfig,
+            @Nullable final IOnCompleteListener listener) {
+        enforceNetworkStackPermission(mContext);
+        if (!mMultiProxyEnabled) {
+            throw new UnsupportedOperationException("Multi-proxy feature is disabled");
+        }
+        Objects.requireNonNull(profile, "profile must not be null");
+        if (DBG) {
+            log("setProfileProxyConfig " + profile + " to " + proxyConfig);
+        }
+        if (profile.getIdentifier() < 0) {
+            throw new IllegalArgumentException(
+                    "Must explicitly specify a user handle (UserHandle.CURRENT/ALL not supported)");
+        }
+        if (!mUserManager.isManagedProfile(profile.getIdentifier())) {
+            throw new IllegalArgumentException("Profile must be a managed profile: " + profile);
+        }
+
+        if (proxyConfig != null) {
+            for (int uid : proxyConfig.getAppProxies().keySet()) {
+                if (!UserHandle.getUserHandleForUid(uid).equals(profile)) {
+                    throw new IllegalArgumentException(
+                            "UID " + uid + " does not belong to profile " + profile);
+                }
+            }
+            for (int uid : proxyConfig.getExcludedUids()) {
+                if (!UserHandle.getUserHandleForUid(uid).equals(profile)) {
+                    throw new IllegalArgumentException(
+                            "UID " + uid + " does not belong to profile " + profile);
+                }
+            }
+        }
+
+        mHandler.sendMessage(mHandler.obtainMessage(EVENT_SET_PROFILE_PROXY_CONFIG,
+                new ProfileProxyConfigParams(profile, proxyConfig, listener)));
+    }
+
+    private static final class ProfileProxyConfigParams {
+        @NonNull final UserHandle mProfile;
+        @Nullable final ProfileProxyConfig mProxyConfig;
+        @Nullable final IOnCompleteListener mListener;
+
+        ProfileProxyConfigParams(@NonNull UserHandle profile,
+                @Nullable ProfileProxyConfig proxyConfig,
+                @Nullable IOnCompleteListener listener) {
+            mProfile = profile;
+            mProxyConfig = proxyConfig;
+            mListener = listener;
+        }
+    }
+
+    @Nullable
+    private ProxyInfo getProxyForUidAndNai(int uid, @Nullable NetworkAgentInfo nai) {
+        final ProxyInfo policyProxy = mProxyTracker.getProxyForUid(uid);
+        if (policyProxy != null) {
+            return policyProxy;
+        }
+        return nai != null ? nai.linkProperties.getHttpProxy() : null;
+    }
+
+    private void handleSetProfileProxyConfig(@NonNull ProfileProxyConfigParams params) {
+        if (!mMultiProxyEnabled) {
+            throw new IllegalStateException("Multi-proxy feature is disabled");
+        }
+
+        // TODO: Handle global proxy interaction when MultiProxyTracker tracks global proxy state
+        // on the handler thread.
+
+        // 1. Snapshot effective proxy for all active (nri, nai) pairs in this profile before
+        // applying the new config.
+        final Map<Pair<NetworkRequestInfo, NetworkAgentInfo>, ProxyInfo> oldProxies =
+                new ArrayMap<>();
+        forEachNetworkAgentInfo(nai -> {
+            for (int i = 0; i < nai.numNetworkRequests(); i++) {
+                final NetworkRequest nr = nai.requestAt(i);
+                final NetworkRequestInfo nri = mNetworkRequests.get(nr);
+                // PendingIntent requests only receive CALLBACK_AVAILABLE and do not support
+                // live proxy/LinkProperties update callbacks.
+                if (nri.mPendingIntent == null
+                        && UserHandle.getUserHandleForUid(nri.mAsUid).equals(params.mProfile)) {
+                    oldProxies.put(new Pair<>(nri, nai), getProxyForUidAndNai(nri.mAsUid, nai));
+                }
+            }
+        });
+
+        // 2. Apply the new profile configuration
+        mProxyTracker.setProfileProxyConfig(params.mProfile, params.mProxyConfig);
+
+        // 3. Notify only requests whose effective proxy changed
+        for (final Map.Entry<Pair<NetworkRequestInfo, NetworkAgentInfo>, ProxyInfo> entry
+                : oldProxies.entrySet()) {
+            final NetworkRequestInfo nri = entry.getKey().first;
+            final NetworkAgentInfo nai = entry.getKey().second;
+            final ProxyInfo oldProxy = entry.getValue();
+            final ProxyInfo newProxy = getProxyForUidAndNai(nri.mAsUid, nai);
+            if (!Objects.equals(oldProxy, newProxy)) {
+                callCallbackForRequest(nri, nai, CALLBACK_PROXY_CHANGED, 0);
+                callCallbackForRequest(nri, nai, CALLBACK_IP_CHANGED, 0);
+            }
+        }
+
+        if (null != params.mListener) {
+            try {
+                params.mListener.onComplete();
+            } catch (RemoteException e) {
+                loge("Listener for setProfileProxyConfig has died");
+            }
+        }
+
+        // TODO(b/542076953): Disable Local Network Protection (LNP) rules when a profile proxy is
+        // active for the UID.
+    }
+
     private Set<UidRange> getUidListToBeAppliedForNetworkPreference(
             @NonNull final UserHandle profile,
             @NonNull final ProfileNetworkPreference profileNetworkPreference) {
@@ -16282,6 +16201,7 @@ public class ConnectivityService extends IConnectivityManager.Stub
         final NetworkCapabilities messagingCap = new NetworkCapabilities.Builder()
                 .addCapability(NET_CAPABILITY_INTERNET)
                 .addCapability(NET_CAPABILITY_NOT_VCN_MANAGED)
+                // TODO: b/486074380 Add capability NET_CAPABILITY_SATELLITE_MESSAGING
                 .removeCapability(NET_CAPABILITY_NOT_RESTRICTED)
                 .removeCapability(NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED)
                 .addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE)
@@ -16386,6 +16306,13 @@ public class ConnectivityService extends IConnectivityManager.Stub
                 &&  Build.VERSION.SDK_INT == Build.VERSION_CODES.CINNAMON_BUN;
     }
 
+    // Temporary workaround for app-specific networks to ensure OEMs do not encounter any issues
+    // when upgrading to Android 17.
+    // TODO(b/519640818): Remove this in M-2026-08.
+    private boolean shouldSkipLnpOnAppSpecificNetwork(@NonNull final NetworkAgentInfo nai) {
+        return nai.isAppSpecificNetwork();
+    }
+
     /**
      * Used by automotive devices to set the network preferences used to direct traffic at an
      * application level as per the given OemNetworkPreferences. An example use-case would be an
@@ -16427,8 +16354,8 @@ public class ConnectivityService extends IConnectivityManager.Stub
      * @param ranges The uid ranges which will treat VPN as the only preferred network. Clear the
      *               setting for this session if the array is empty. Null is not allowed, the
      *               method will use {@link Objects#requireNonNull(Object)} to check this variable.
-     * @hide
      */
+    @Hide
     @Override
     public void setVpnNetworkPreference(String session, UidRange[] ranges) {
         Objects.requireNonNull(ranges);
@@ -17110,14 +17037,11 @@ public class ConnectivityService extends IConnectivityManager.Stub
         // The bitmask must be built based on final properties initialized in the constructor, to
         // ensure that it does not change over time and is always consistent between
         // ConnectivityManager and ConnectivityService.
-        if (mUseDeclaredMethodsForCallbacksEnabled) {
-            features |= ConnectivityManager.FEATURE_USE_DECLARED_METHODS_FOR_CALLBACKS;
-        }
         if (mQueueNetworkAgentEventsInSystemServer) {
             features |= ConnectivityManager.FEATURE_QUEUE_NETWORK_AGENT_EVENTS_IN_SYSTEM_SERVER;
         }
-        if (mIsOttNetworkSlicingEnabled) {
-            features |= ConnectivityManager.FEATURE_OTT_NETWORK_SLICING;
+        if (mMultiProxyEnabled) {
+            features |= ConnectivityManager.FEATURE_MULTI_PROXY;
         }
         return features;
     }
